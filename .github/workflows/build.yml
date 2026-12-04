@@ -1,0 +1,66 @@
+name: AstralOpt
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/build.yml"
+      - ".github/scripts/**"
+      - "Astral/**"
+      - "modules/**"
+      - "version"
+
+concurrency:
+  group: build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build AstralOpt
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6.0.2
+        with:
+          # Full history needed so version_code (git rev-list --count)
+          # in compile_zip.sh reflects the real commit count, not just
+          # the shallow-clone default of 1.
+          fetch-depth: 0
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk
+
+      - name: NDK Setup
+        uses: nttld/setup-ndk@v1.6.0
+        with:
+          ndk-version: r30-beta2
+
+      - name: Build AstralOpt Daemon (arm64-v8a only)
+        working-directory: ./Astral
+        run: cargo ndk -t arm64-v8a build --release
+
+      - name: Compile Flashable Zip
+        id: compileZip
+        run: bash .github/scripts/compile_zip.sh
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.compileZip.outputs.artifactName }}
+          path: ${{ steps.compileZip.outputs.zipPath }}
+          if-no-files-found: error
+          # Ship the file as-is without GitHub's own zip wrapper --
+          # this is what actually fixes the "zip within a zip" problem.
+          # (compression-level only matters when archive isn't false,
+          # so it's dropped here since it'd be a no-op.)
+          archive: false
