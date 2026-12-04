@@ -1,1 +1,10 @@
 target/
+mainfiles/
+*.zip
+*.sha256
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.vscode/
+.idea/
