@@ -94,7 +94,7 @@ extract "$ZIPFILE" uninstall.sh "$MODPATH"
 echo "- Extracting extended tuning config..."
 extract "$ZIPFILE" tune.conf "$MODPATH"
 echo "- Extracting module banner..."
-extract "$ZIPFILE" module.banner.jpg "$MODPATH"
+extract "$ZIPFILE" banner.astral.jpg "$MODPATH"
 
 # Skip mountify
 touch "$MODPATH/skip_mountify"

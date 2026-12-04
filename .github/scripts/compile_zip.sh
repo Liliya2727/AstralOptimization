@@ -78,11 +78,11 @@ cp modules/META-INF/com/google/android/update-binary mainfiles/META-INF/com/goog
 cp modules/META-INF/com/google/android/updater-script mainfiles/META-INF/com/google/android/updater-script
 cp LICENSE mainfiles/ 2>/dev/null || true
 
-if [ -f modules/module.banner.jpg ]; then
-	cp modules/module.banner.jpg mainfiles/
-	need_integrity+=("mainfiles/module.banner.jpg")
+if [ -f modules/banner.astral.jpg ]; then
+	cp modules/banner.astral.jpg mainfiles/
+	need_integrity+=("mainfiles/banner.astral.jpg")
 else
-	echo "::warning::modules/module.banner.jpg not found - device install will fail on the banner check until it's added"
+	echo "::warning::modules/banner.astral.jpg not found - device install will fail on the banner check until it's added"
 fi
 
 chmod +x mainfiles/AstralOpt mainfiles/*.sh
