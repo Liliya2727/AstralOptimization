@@ -17,13 +17,10 @@
 // Config: /data/adb/.config/AstralOpt/tune.conf
 // Every key is optional; missing/invalid keys fall back to the defaults below.
 //
-//   # RT scheduling (ported from AsoulOpt, but safer defaults)
+//   # RT scheduling (per-thread game scheduling only, no global sysctl writes)
 //   rt=1
 //   rt_scope=prime              # none | prime | prime_big
 //   rt_priority=1               # 1..99
-//   rt_timeslice_ms=3
-//   rt_period_us=30000
-//   rt_runtime_us=29500         # must be <= period (-1 = unlimited, clamped)
 //
 //   # WALT sysctls (auto-detected; silently skipped on non-WALT kernels)
 //   walt=1
@@ -52,9 +49,6 @@ pub struct Policy {
     pub rt_enable: bool,
     pub rt_scope: RtScope,
     pub rt_priority: i32,
-    pub rt_timeslice_ms: i32,
-    pub rt_period_us: i32,
-    pub rt_runtime_us: i32,
     pub walt_enable: bool,
     pub boost_enable: bool,
     pub uclamp_prime_min: u32,
@@ -70,9 +64,6 @@ impl Default for Policy {
             rt_enable: true,
             rt_scope: RtScope::Prime,
             rt_priority: 1,
-            rt_timeslice_ms: 3,
-            rt_period_us: 30_000,
-            rt_runtime_us: 29_500,
             walt_enable: true,
             boost_enable: true,
             uclamp_prime_min: 512,
@@ -113,30 +104,6 @@ impl Policy {
                         p.rt_priority = n.clamp(1, 99);
                     }
                 }
-                "rt_timeslice_ms" => {
-                    if let Ok(n) = v.parse::<i32>() {
-                        if n > 0 {
-                            p.rt_timeslice_ms = n;
-                        }
-                    }
-                }
-                "rt_period_us" => {
-                    if let Ok(n) = v.parse::<i32>() {
-                        if n > 0 {
-                            p.rt_period_us = n;
-                        }
-                    }
-                }
-                "rt_runtime_us" => {
-                    if let Ok(n) = v.parse::<i32>() {
-                        // -1 means "unlimited RT" in the kernel; that is how
-                        // a bad config can hang the whole device, so never
-                        // accept it. Clamp into [1, period].
-                        if n > 0 {
-                            p.rt_runtime_us = n;
-                        }
-                    }
-                }
                 "walt" => p.walt_enable = parse_bool(v, p.walt_enable),
                 "boost" => p.boost_enable = parse_bool(v, p.boost_enable),
                 "uclamp_prime_min" => {
@@ -150,10 +117,6 @@ impl Policy {
                 "stune_big_boost" => p.stune_big_boost = parse_pct(v, p.stune_big_boost),
                 _ => {}
             }
-        }
-        // Cross-field validation: runtime must never exceed period.
-        if p.rt_runtime_us <= 0 || p.rt_runtime_us > p.rt_period_us {
-            p.rt_runtime_us = (p.rt_period_us * 98) / 100;
         }
         p
     }
@@ -184,7 +147,7 @@ mod tests {
         let p = Policy::default();
         assert!(p.rt_enable);
         assert_eq!(p.rt_scope, RtScope::Prime);
-        assert!(p.rt_runtime_us > 0 && p.rt_runtime_us <= p.rt_period_us);
+        assert!((1..=99).contains(&p.rt_priority));
     }
 
     #[test]

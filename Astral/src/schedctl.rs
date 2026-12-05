@@ -16,11 +16,9 @@
 //
 // Two features from AsoulOpt are ported here, plus their modern replacement:
 //
-//  1. SCHED_RR | SCHED_RESET_ON_FORK for hot threads, with the three RT
-//     sysctls (rr_timeslice / rt_period / rt_runtime). Unlike AsoulOpt we do
-//     NOT write -1 to rt_runtime first: that momentarily gives RT tasks
-//     unlimited CPU and can wedge the device. Original values are snapshotted
-//     and restored on shutdown.
+//  1. SCHED_RR | SCHED_RESET_ON_FORK for hot game threads (per-thread only;
+//     global kernel RT sysctls are left untouched so boot/idle behavior is
+//     unaffected).
 //
 //  2. A schedtune-like per-thread boost. schedtune was removed from mainline;
 //     the supported mechanism is uclamp via sched_setattr(), which is what
@@ -34,18 +32,13 @@
 
 use crate::android_ffi as ffi;
 use crate::classify::Cluster;
-use crate::{logln, logwarn};
+use crate::logln;
 use crate::policy::{Policy, RtScope};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fs;
 use std::sync::Mutex;
 
-const RT_SYSCTLS: &[&str] = &[
-    "/proc/sys/kernel/sched_rr_timeslice_ms",
-    "/proc/sys/kernel/sched_rt_period_us",
-    "/proc/sys/kernel/sched_rt_runtime_us",
-];
 const UCLAMP_PROBE: &str = "/proc/sys/kernel/sched_util_clamp_min";
 const STUNE_ROOT: &str = "/dev/stune";
 
@@ -56,12 +49,6 @@ enum BoostBackend {
     None,
 }
 
-#[derive(Debug)]
-struct Sysctl {
-    path: &'static str,
-    original: Option<String>,
-}
-
 pub struct SchedCtl {
     rt_enable: bool,
     rt_scope: RtScope,
@@ -70,7 +57,6 @@ pub struct SchedCtl {
     /// Indexed by cluster_idx(): little, big, prime, all.
     uclamp: [u32; 4],
     stune_boost: [u32; 4],
-    sysctls: Vec<Sysctl>,
     /// TIDs whose policy/uclamp we changed, so shutdown can undo it.
     touched: Mutex<HashSet<i32>>,
 }
@@ -83,10 +69,6 @@ fn cluster_idx(c: Cluster) -> usize {
         Cluster::All => 3,
         Cluster::Skip => 0,
     }
-}
-
-fn read_trim(path: &str) -> Option<String> {
-    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
 fn write_value(path: &str, value: &str) -> bool {
@@ -107,13 +89,8 @@ impl SchedCtl {
                 policy.uclamp_all_min,
             ],
             stune_boost: [0, policy.stune_big_boost, policy.stune_prime_boost, 0],
-            sysctls: Vec::new(),
             touched: Mutex::new(HashSet::new()),
         };
-
-        if policy.rt_enable {
-            me.apply_rt_sysctls(policy);
-        }
 
         if policy.boost_enable {
             me.boost = if Self::uclamp_works() {
@@ -160,34 +137,6 @@ impl SchedCtl {
     fn setattr(tid: i32, attr: &ffi::SchedAttr) -> bool {
         let ptr = attr as *const ffi::SchedAttr as *const c_void;
         unsafe { ffi::syscall(ffi::NR_SCHED_SETATTR, tid as i64, ptr, 0i64) == 0 }
-    }
-
-    fn apply_rt_sysctls(&mut self, policy: &Policy) {
-        for &path in RT_SYSCTLS {
-            self.sysctls.push(Sysctl {
-                path,
-                original: read_trim(path),
-            });
-        }
-        // Order matters: runtime must never exceed period, even transiently.
-        // AsoulOpt writes -1 to runtime first to be able to shrink period;
-        // that briefly gives RT tasks unlimited CPU. Lowering runtime first
-        // (it is already <= the old, larger period) avoids that entirely.
-        let runtime = write_value(
-            "/proc/sys/kernel/sched_rt_runtime_us",
-            &policy.rt_runtime_us.to_string(),
-        );
-        let period = write_value(
-            "/proc/sys/kernel/sched_rt_period_us",
-            &policy.rt_period_us.to_string(),
-        );
-        let slice = write_value(
-            "/proc/sys/kernel/sched_rr_timeslice_ms",
-            &policy.rt_timeslice_ms.to_string(),
-        );
-        if !(period && runtime && slice) {
-            logwarn!("astralopt: some RT sysctls could not be written (read-only kernel?)");
-        }
     }
 
     fn wants_rt(&self, cluster: Cluster) -> bool {
@@ -296,24 +245,19 @@ impl SchedCtl {
         }
     }
 
-    /// Restore every touched thread and all sysctls. Called on shutdown.
+    /// Restore every touched thread. Called on shutdown.
     pub fn restore_all(&self) {
         let tids: Vec<i32> = self
             .touched
             .lock()
             .map(|s| s.iter().copied().collect())
             .unwrap_or_default();
+        let count = tids.len();
         for tid in tids {
             self.release(tid);
         }
-        // Restore in reverse order of application.
-        for sc in self.sysctls.iter().rev() {
-            if let Some(ref original) = sc.original {
-                let _ = write_value(sc.path, original);
-            }
-        }
-        if !self.sysctls.is_empty() {
-            logln!("astralopt: schedctl: threads and sysctls restored");
+        if count > 0 {
+            logln!("astralopt: schedctl: {} thread(s) restored", count);
         }
     }
 }
@@ -336,7 +280,6 @@ mod tests {
             boost: BoostBackend::None,
             uclamp: [0; 4],
             stune_boost: [0; 4],
-            sysctls: Vec::new(),
             touched: Mutex::new(HashSet::new()),
         }
     }

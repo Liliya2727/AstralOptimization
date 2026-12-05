@@ -247,7 +247,7 @@ fn main() {
         thread::sleep(Duration::from_secs(sleep));
     }
 
-    // Return RT policies, uclamp and sysctls to their original values.
+    // Return RT policies and uclamp to their original values.
     sched.restore_all();
 
     update_module_description(DESC_STOPPED);
