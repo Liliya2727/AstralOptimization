@@ -18,7 +18,7 @@
 // rest of the crate stays 100% safe Rust. This file only holds ABI details:
 // prototypes, flag values and constants -- no policy.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_int, c_long, c_void};
 
 // ---------------------------------------------------------------------------
 // logging (used by crate::log)
@@ -41,6 +41,41 @@ pub const ANDROID_LOG_INFO: i32 = 4;
 pub const ANDROID_LOG_WARN: i32 = 5;
 pub const ANDROID_LOG_ERROR: i32 = 6;
 
+/// POSIX `struct tm` (glibc + bionic ABI).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Tm {
+    pub tm_sec: c_int,
+    pub tm_min: c_int,
+    pub tm_hour: c_int,
+    pub tm_mday: c_int,
+    pub tm_mon: c_int,
+    pub tm_year: c_int,
+    pub tm_wday: c_int,
+    pub tm_yday: c_int,
+    pub tm_isdst: c_int,
+    pub tm_gmtoff: c_long,
+    pub tm_zone: *const c_char,
+}
+
+impl Tm {
+    pub const fn zeroed() -> Self {
+        Self {
+            tm_sec: 0,
+            tm_min: 0,
+            tm_hour: 0,
+            tm_mday: 0,
+            tm_mon: 0,
+            tm_year: 0,
+            tm_wday: 0,
+            tm_yday: 0,
+            tm_isdst: 0,
+            tm_gmtoff: 0,
+            tm_zone: std::ptr::null(),
+        }
+    }
+}
+
 unsafe extern "C" {
     // `open` is variadic in C so it can take the optional mode_t; keeping it
     // variadic here matches the real prototype on every ABI.
@@ -49,6 +84,7 @@ unsafe extern "C" {
     pub fn close(fd: i32) -> i32;
     pub fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
     pub fn rename(old: *const c_char, new: *const c_char) -> i32;
+    pub fn localtime_r(timep: *const c_long, result: *mut Tm) -> *mut Tm;
 }
 
 // __android_log_write() lives in NDK's liblog (hence the -llog link).

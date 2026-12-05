@@ -14,8 +14,9 @@
 //
 // log.rs - daemon logger: file + logcat, both written through raw C calls.
 //
-//   * file:    /data/adb/.config/AstralOpt/daemon.log, prefixed with the unix
-//              epoch, rotated to daemon.log.old after LOG_MAX_BYTES
+//   * file:    /data/adb/.config/AstralOpt/daemon.log, prefixed with local
+//              timestamp (YYYY-MM-DD HH:MM:SS.mmm) and level (INFO/WARN/ERROR),
+//              rotated to daemon.log.old after LOG_MAX_BYTES
 //              (one previous generation kept).
 //   * logcat:  __android_log_write() with tag "AstralOpt".
 //
@@ -25,7 +26,7 @@
 
 use crate::android_ffi as ffi;
 use std::borrow::Cow;
-use std::ffi::{c_void, CString};
+use std::ffi::{c_long, c_void, CString};
 use std::io;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,11 +40,35 @@ const TAG: &str = "AstralOpt";
 
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
-fn epoch_secs() -> u64 {
-    SystemTime::now()
+fn format_timestamp() -> String {
+    let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .unwrap_or_default();
+    let secs = dur.as_secs() as c_long;
+    let millis = dur.subsec_millis();
+    let mut tm = ffi::Tm::zeroed();
+    let res = unsafe { ffi::localtime_r(&secs, &mut tm) };
+    if res.is_null() {
+        return format!("1970-01-01 00:00:00.{millis:03}");
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        millis,
+    )
+}
+
+fn level_str(prio: i32) -> &'static str {
+    match prio {
+        ffi::ANDROID_LOG_WARN => "WARN",
+        ffi::ANDROID_LOG_ERROR => "ERROR",
+        _ => "INFO",
+    }
 }
 
 /// Writes the whole buffer, retrying short writes and EINTR.
@@ -108,7 +133,7 @@ fn emit_to(path: &str, old_path: &str, prio: i32, msg: &str) {
 
     let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let line = format!("[{}] {}\n", epoch_secs(), msg);
+    let line = format!("{} {} {}\n", format_timestamp(), level_str(prio), msg);
     let (Ok(path), Ok(old_path)) = (CString::new(path), CString::new(old_path)) else {
         return;
     };
@@ -189,20 +214,31 @@ mod tests {
     }
 
     #[test]
-    fn appends_epoch_prefixed_lines() {
+    fn appends_timestamp_and_level_prefixed_lines() {
         let (log, old, dir) = tmp_paths("append");
         emit_to(&log, &old, ffi::ANDROID_LOG_INFO, "hello");
-        emit_to(&log, &old, ffi::ANDROID_LOG_INFO, "world");
+        emit_to(&log, &old, ffi::ANDROID_LOG_WARN, "careful");
+        emit_to(&log, &old, ffi::ANDROID_LOG_ERROR, "boom");
 
         let content = fs::read_to_string(&log).unwrap();
         let lines: Vec<&str> = content.lines().collect();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 3);
+
+        // Expected format: "YYYY-MM-DD HH:MM:SS.mmm LEVEL msg"
         for l in &lines {
-            assert!(l.starts_with('['), "missing epoch prefix: {l}");
-            assert!(l.contains("] "), "missing '] ' separator: {l}");
+            let b = l.as_bytes();
+            assert!(b.len() > 24, "line too short: {l}");
+            assert_eq!(b[4], b'-', "missing year-month '-': {l}");
+            assert_eq!(b[7], b'-', "missing month-day '-': {l}");
+            assert_eq!(b[10], b' ', "missing date-time space: {l}");
+            assert_eq!(b[13], b':', "missing hour-min ':': {l}");
+            assert_eq!(b[16], b':', "missing min-sec ':': {l}");
+            assert_eq!(b[19], b'.', "missing sec-ms '.': {l}");
+            assert_eq!(b[23], b' ', "missing ms-level space: {l}");
         }
-        assert!(lines[0].ends_with("hello"));
-        assert!(lines[1].ends_with("world"));
+        assert!(lines[0].ends_with(" INFO hello"), "got: {}", lines[0]);
+        assert!(lines[1].ends_with(" WARN careful"), "got: {}", lines[1]);
+        assert!(lines[2].ends_with(" ERROR boom"), "got: {}", lines[2]);
         let _ = fs::remove_dir_all(dir);
     }
 
