@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.0.1] — 5 Dec 2026
+
+### Changed
+- **Daemon log format** (`log.rs`, `android_ffi.rs`) — `daemon.log` now prefixes lines with local timestamps (`YYYY-MM-DD HH:MM:SS.mmm`) and explicit log levels (`INFO`, `WARN`, `ERROR`) instead of raw Unix epoch seconds.
+
+### Removed
+- **Boot-time global RT sysctl tweaks** (`schedctl.rs`, `policy.rs`, `tune.conf`) — removed global writes to `sched_rt_runtime_us`, `sched_rt_period_us`, and `sched_rr_timeslice_ms` on daemon startup so AstralOpt only tunes active game threads.
+
 ## [4.0.0] — 4 Dec 2026
 
 ### Added
