@@ -79,6 +79,8 @@ echo "- All binaries installed successfully"
 # Extract Module standard files
 echo "- Extracting service.sh..."
 extract "$ZIPFILE" service.sh "$MODPATH"
+echo "- Extracting action.sh..."
+extract "$ZIPFILE" action.sh "$MODPATH"
 echo "- Extracting cleanup.sh..."
 extract "$ZIPFILE" cleanup.sh "$MODPATH"
 echo "- Extracting module.prop..."
@@ -144,5 +146,6 @@ if [ "$KSU" = "true" ] || [ "$APATCH" = "true" ]; then
 fi
 
 set_perm_recursive "$MODPATH/system/bin" 0 0 0755 0755
+set_perm "$MODPATH/action.sh" 0 0 0755
 
 installation_complete
