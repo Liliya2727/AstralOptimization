@@ -60,12 +60,6 @@ mkdir -p "$MODULE_CONFIG"
 mkdir -p "$MODPATH/system/bin"
 echo "- Create module config"
 
-# Extended tuning defaults (RT / WALT / uclamp). Never overwrite user edits.
-if [ -f "$MODPATH/tune.conf" ] && [ ! -f "$MODULE_CONFIG/tune.conf" ]; then
-  cp "$MODPATH/tune.conf" "$MODULE_CONFIG/tune.conf"
-  echo "- Installed default tune.conf"
-fi
-
 # Flashable integrity checkup
 echo "- Extracting verify.sh"
 unzip -o "$ZIPFILE" 'verify.sh' -d "$TMPDIR" >&2
@@ -93,6 +87,11 @@ echo "- Extracting uninstall.sh..."
 extract "$ZIPFILE" uninstall.sh "$MODPATH"
 echo "- Extracting extended tuning config..."
 extract "$ZIPFILE" tune.conf "$MODPATH"
+# Extended tuning defaults (RT / WALT / uclamp). Never overwrite user edits.
+if [ -f "$MODPATH/tune.conf" ] && [ ! -f "$MODULE_CONFIG/tune.conf" ]; then
+  cp "$MODPATH/tune.conf" "$MODULE_CONFIG/tune.conf"
+  echo "- Installed default tune.conf"
+fi
 echo "- Extracting module banner..."
 extract "$ZIPFILE" banner.astral.jpg "$MODPATH"
 
