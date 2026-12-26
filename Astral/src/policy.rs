@@ -77,10 +77,14 @@ impl Default for Policy {
 
 impl Policy {
     pub fn load() -> Self {
-        let mut p = Self::default();
         let Ok(text) = fs::read_to_string(CONFIG_PATH) else {
-            return p;
+            return Self::default();
         };
+        Self::parse_str(&text)
+    }
+
+    fn parse_str(text: &str) -> Self {
+        let mut p = Self::default();
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -89,7 +93,8 @@ impl Policy {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            let (k, v) = (k.trim(), v.trim().trim_matches('"'));
+            let k = k.trim();
+            let v = strip_inline_comment(v).trim().trim_matches('"');
             match k {
                 "rt" => p.rt_enable = parse_bool(v, p.rt_enable),
                 "rt_scope" => {
@@ -120,6 +125,18 @@ impl Policy {
         }
         p
     }
+}
+
+fn strip_inline_comment(v: &str) -> &str {
+    let mut in_quotes = false;
+    for (idx, ch) in v.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return &v[..idx],
+            _ => {}
+        }
+    }
+    v
 }
 
 fn parse_bool(v: &str, fallback: bool) -> bool {
@@ -157,5 +174,33 @@ mod tests {
         assert_eq!(parse_bool("???", true), true);
         assert_eq!(parse_uclamp("9999", 1), 1024);
         assert_eq!(parse_pct("200", 1), 100);
+    }
+
+    #[test]
+    fn parse_inline_comments_and_quotes() {
+        let cfg = "\
+# full comment
+rt=0                         # default: 1
+rt_scope=\"prime_big\"       # default: prime
+rt_priority=5                # default: 1 (1..99)
+walt=off                     # default: 1
+boost=true                   # default: 1
+uclamp_prime_min=768         # default: 512
+uclamp_big_min=128           # default: 256
+uclamp_all_min=64            # default: 0
+stune_prime_boost=80         # default: 50
+stune_big_boost=10           # default: 20
+";
+        let p = Policy::parse_str(cfg);
+        assert!(!p.rt_enable);
+        assert_eq!(p.rt_scope, RtScope::PrimeBig);
+        assert_eq!(p.rt_priority, 5);
+        assert!(!p.walt_enable);
+        assert!(p.boost_enable);
+        assert_eq!(p.uclamp_prime_min, 768);
+        assert_eq!(p.uclamp_big_min, 128);
+        assert_eq!(p.uclamp_all_min, 64);
+        assert_eq!(p.stune_prime_boost, 80);
+        assert_eq!(p.stune_big_boost, 10);
     }
 }
