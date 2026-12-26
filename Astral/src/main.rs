@@ -352,6 +352,7 @@ fn main() {
                         fps_ctrl.set_enabled(policy.adaptive_uclamp);
                         if !policy.adaptive_uclamp {
                             sched.set_uclamp_scale(100);
+                            sched.set_rt_boost(false);
                         }
                         monitor::set_bg_timeout(policy.bg_timeout_sec);
                         logln!("astralopt: reloaded tune.conf for new game session");
@@ -375,8 +376,13 @@ fn main() {
                     sched.set_thermal_backoff(backoff);
                     force = true;
                 }
-                if let Some(scale_pct) = fps_ctrl.tick(&pids) {
+                let fps_upd = fps_ctrl.tick(&pids);
+                if let Some(scale_pct) = fps_upd.scale_pct {
                     sched.set_uclamp_scale(scale_pct);
+                    force = true;
+                }
+                if let Some(rt_boost) = fps_upd.rt_boost {
+                    sched.set_rt_boost(rt_boost);
                     force = true;
                 }
                 if force {
@@ -418,6 +424,7 @@ fn main() {
             logln!("astralopt: session end {} (gameinfo empty/stale)", last_seen_pkg);
             sched.restore_all();
             sched.set_thermal_backoff(false);
+            sched.set_rt_boost(false);
             sched.set_uclamp_scale(100);
             walt.on_game_exit();
             bg_iso.on_game_exit();

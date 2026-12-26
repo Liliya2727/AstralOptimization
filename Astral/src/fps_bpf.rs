@@ -671,6 +671,15 @@ const SCALE_MAX_PCT: u32 = 125;
 const SCALE_STEP_DOWN: u32 = 10;
 const SCALE_STEP_UP: u32 = 20;
 const STABLE_TICKS_FOR_STEP_DOWN: u32 = 5;
+const RT_ESCALATE_TICKS: u32 = 2;
+const RT_RELAX_TICKS: u32 = 8;
+
+/// Changes emitted by `FpsController::tick()` when adaptive tuning should react.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FpsUpdate {
+    pub scale_pct: Option<u32>,
+    pub rt_boost: Option<bool>,
+}
 
 pub struct FpsController {
     enabled: bool,
@@ -681,6 +690,9 @@ pub struct FpsController {
     target_fps: u32,
     stable_ticks: u32,
     scale_pct: u32,
+    heavy_jank_ticks: u32,
+    rt_stable_ticks: u32,
+    rt_boosted: bool,
     recent_fps: Vec<u32>,
 }
 
@@ -696,6 +708,9 @@ impl FpsController {
             target_fps: 60,
             stable_ticks: 0,
             scale_pct: 100,
+            heavy_jank_ticks: 0,
+            rt_stable_ticks: 0,
+            rt_boosted: false,
             recent_fps: Vec::with_capacity(32),
         }
     }
@@ -717,19 +732,24 @@ impl FpsController {
         self.target_fps = 60;
         self.stable_ticks = 0;
         self.scale_pct = 100;
+        self.heavy_jank_ticks = 0;
+        self.rt_stable_ticks = 0;
+        self.rt_boosted = false;
         self.recent_fps.clear();
     }
 
-    /// Samples live FPS + jank for `pids` and returns `Some(new_scale_pct)`
-    /// whenever the recommended `uclamp_min` percentage changes.
-    pub fn tick(&mut self, pids: &[i32]) -> Option<u32> {
+    /// Samples live FPS + jank for `pids` and returns any recommended
+    /// `uclamp_min` percentage or frame-aware RT scope change.
+    pub fn tick(&mut self, pids: &[i32]) -> FpsUpdate {
         if !self.enabled {
-            return None;
+            return FpsUpdate::default();
         }
-        let (frames, janks) = {
+        let Some((frames, janks)) = (|| {
             let bpf = self.bpf.as_mut()?;
             bpf.sync_targets(pids);
-            bpf.read_stats()?
+            bpf.read_stats()
+        })() else {
+            return FpsUpdate::default();
         };
         let now = Instant::now();
 
@@ -740,12 +760,12 @@ impl FpsController {
             if let Some(ref bpf) = self.bpf {
                 bpf.set_jank_threshold_ns(jank_threshold_ns(self.target_fps));
             }
-            return None;
+            return FpsUpdate::default();
         };
 
         let elapsed_ms = now.duration_since(prev_t).as_millis() as u64;
         if elapsed_ms < 900 {
-            return None;
+            return FpsUpdate::default();
         }
         self.last_time = Some(now);
         let df = frames.saturating_sub(self.last_frames);
@@ -755,7 +775,7 @@ impl FpsController {
 
         let fps = ((df.saturating_mul(1000)) / elapsed_ms) as u32;
         let prev_target = self.target_fps;
-        let changed = self.step_policy(fps, dj);
+        let upd = self.step_policy(fps, dj);
         if self.target_fps != prev_target {
             if let Some(ref bpf) = self.bpf {
                 bpf.set_jank_threshold_ns(jank_threshold_ns(self.target_fps));
@@ -767,7 +787,7 @@ impl FpsController {
                 fps
             );
         }
-        if let Some(scale) = changed {
+        if let Some(scale) = upd.scale_pct {
             logln!(
                 "astralopt: fps={} target={} jank={} -> uclamp_scale={}%",
                 fps,
@@ -776,11 +796,21 @@ impl FpsController {
                 scale
             );
         }
-        changed
+        if let Some(rt_on) = upd.rt_boost {
+            logln!(
+                "astralopt: frame-aware RT {} (fps={} target={} jank={})",
+                if rt_on { "Prime -> PrimeBig" } else { "PrimeBig -> Prime" },
+                fps,
+                self.target_fps,
+                dj
+            );
+        }
+        upd
     }
 
-    /// Pure state transition for unit testing: updates target bucket & scale.
-    fn step_policy(&mut self, fps: u32, jank_delta: u64) -> Option<u32> {
+    /// Pure state transition for unit testing: updates target bucket, scale,
+    /// and frame-aware RT escalation.
+    fn step_policy(&mut self, fps: u32, jank_delta: u64) -> FpsUpdate {
         if fps >= 15 {
             self.recent_fps.push(fps);
             if self.recent_fps.len() > 20 {
@@ -792,14 +822,21 @@ impl FpsController {
         }
 
         let prev_scale = self.scale_pct;
+        let prev_rt = self.rt_boosted;
+
         if fps < 15 {
-            // Loading / menu idle: relax boost gently so SoC can cool down.
+            // Loading / menu idle: relax boost & drop RT escalation so SoC cools down.
             self.stable_ticks = 0;
+            self.heavy_jank_ticks = 0;
+            self.rt_stable_ticks = 0;
+            self.rt_boosted = false;
             self.scale_pct = self.scale_pct.saturating_sub(SCALE_STEP_DOWN).max(SCALE_MIN_PCT);
         } else {
             let ok_floor = (self.target_fps * 95) / 100;
+            let heavy_floor = (self.target_fps * 85) / 100;
             if fps < ok_floor || jank_delta > 0 {
                 self.stable_ticks = 0;
+                self.rt_stable_ticks = 0;
                 self.scale_pct = (self.scale_pct + SCALE_STEP_UP).min(SCALE_MAX_PCT);
             } else {
                 self.stable_ticks += 1;
@@ -810,10 +847,29 @@ impl FpsController {
                         .saturating_sub(SCALE_STEP_DOWN)
                         .max(SCALE_MIN_PCT);
                 }
+                if self.rt_boosted {
+                    self.rt_stable_ticks += 1;
+                    if self.rt_stable_ticks >= RT_RELAX_TICKS {
+                        self.rt_stable_ticks = 0;
+                        self.rt_boosted = false;
+                    }
+                }
+            }
+
+            if fps < heavy_floor || jank_delta >= 3 {
+                self.heavy_jank_ticks += 1;
+                if !self.rt_boosted && self.heavy_jank_ticks >= RT_ESCALATE_TICKS {
+                    self.rt_boosted = true;
+                }
+            } else {
+                self.heavy_jank_ticks = 0;
             }
         }
 
-        (self.scale_pct != prev_scale).then_some(self.scale_pct)
+        FpsUpdate {
+            scale_pct: (self.scale_pct != prev_scale).then_some(self.scale_pct),
+            rt_boost: (self.rt_boosted != prev_rt).then_some(self.rt_boosted),
+        }
     }
 }
 
@@ -889,15 +945,28 @@ format:
             target_fps: 60,
             stable_ticks: 0,
             scale_pct: 100,
+            heavy_jank_ticks: 0,
+            rt_stable_ticks: 0,
+            rt_boosted: false,
             recent_fps: Vec::new(),
         };
         // 5 consecutive stable 60 FPS ticks -> steps down to 90%.
         for _ in 0..4 {
-            assert_eq!(ctrl.step_policy(60, 0), None);
+            assert_eq!(ctrl.step_policy(60, 0).scale_pct, None);
         }
-        assert_eq!(ctrl.step_policy(60, 0), Some(90));
-        // FPS drop to 48 -> immediately steps up to 110%.
-        assert_eq!(ctrl.step_policy(48, 1), Some(110));
+        assert_eq!(ctrl.step_policy(60, 0).scale_pct, Some(90));
+        // Heavy drop twice -> steps up uclamp & escalates RT to PrimeBig.
+        let u1 = ctrl.step_policy(48, 3);
+        assert_eq!(u1.scale_pct, Some(110));
+        assert_eq!(u1.rt_boost, None);
+        let u2 = ctrl.step_policy(48, 3);
+        assert_eq!(u2.scale_pct, Some(125));
+        assert_eq!(u2.rt_boost, Some(true));
+        // 8 consecutive stable 60 FPS ticks -> relaxes RT back to Prime.
+        for _ in 0..7 {
+            assert_eq!(ctrl.step_policy(60, 0).rt_boost, None);
+        }
+        assert_eq!(ctrl.step_policy(60, 0).rt_boost, Some(false));
     }
 
     #[test]

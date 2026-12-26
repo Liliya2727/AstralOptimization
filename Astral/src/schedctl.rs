@@ -63,6 +63,7 @@ pub struct SchedCtl {
     nice_enable: bool,
     ioprio_enable: bool,
     thermal_backoff: bool,
+    rt_boost: bool,
     uclamp_scale_pct: u32,
     /// TIDs whose policy/uclamp/nice we changed, so game exit/shutdown can undo it.
     touched: Mutex<HashSet<i32>>,
@@ -121,6 +122,7 @@ impl SchedCtl {
             nice_enable: policy.nice_enable,
             ioprio_enable: policy.ioprio_enable,
             thermal_backoff: false,
+            rt_boost: false,
             uclamp_scale_pct: 100,
             touched: Mutex::new(HashSet::new()),
             touched_io: Mutex::new(HashSet::new()),
@@ -207,6 +209,10 @@ impl SchedCtl {
         self.thermal_backoff = active;
     }
 
+    pub fn set_rt_boost(&mut self, active: bool) {
+        self.rt_boost = active;
+    }
+
     pub fn set_uclamp_scale(&mut self, pct: u32) {
         self.uclamp_scale_pct = pct.clamp(25, 150);
     }
@@ -224,7 +230,9 @@ impl SchedCtl {
         }
         match self.rt_scope {
             RtScope::None => false,
-            RtScope::Prime => cluster == Cluster::Prime,
+            RtScope::Prime => {
+                cluster == Cluster::Prime || (self.rt_boost && cluster == Cluster::Big)
+            }
             RtScope::PrimeBig => matches!(cluster, Cluster::Prime | Cluster::Big),
         }
     }
@@ -429,6 +437,7 @@ mod tests {
             nice_enable: true,
             ioprio_enable: true,
             thermal_backoff: false,
+            rt_boost: false,
             uclamp_scale_pct: 100,
             touched: Mutex::new(HashSet::new()),
             touched_io: Mutex::new(HashSet::new()),
@@ -481,5 +490,19 @@ mod tests {
         assert!(!c.wants_rt(Cluster::Big));
         assert_eq!(c.effective_uclamp_min(2), 256);
         assert_eq!(c.effective_uclamp_min(1), 128);
+    }
+
+    #[test]
+    fn frame_aware_rt_boost_extends_prime_to_big_unless_none_or_throttled() {
+        let mut c = ctl(RtScope::Prime, true);
+        assert!(!c.wants_rt(Cluster::Big));
+        c.set_rt_boost(true);
+        assert!(c.wants_rt(Cluster::Big));
+        c.set_thermal_backoff(true);
+        assert!(!c.wants_rt(Cluster::Big));
+
+        let mut none = ctl(RtScope::None, true);
+        none.set_rt_boost(true);
+        assert!(!none.wants_rt(Cluster::Big));
     }
 }
