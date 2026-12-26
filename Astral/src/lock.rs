@@ -41,3 +41,21 @@ pub fn acquire_lock() -> Option<fs::File> {
     let _ = writeln!(file, "{}", std::process::id());
     Some(file)
 }
+
+/// Reads the PID recorded in `LOCK_PATH`, if present and valid.
+pub fn read_lock_pid() -> Option<i32> {
+    fs::read_to_string(LOCK_PATH)
+        .ok()?
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|&pid| pid > 0)
+}
+
+/// Returns true if another process currently holds the exclusive flock.
+pub fn is_locked() -> bool {
+    let Ok(file) = OpenOptions::new().read(true).open(LOCK_PATH) else {
+        return false;
+    };
+    unsafe { ffi::flock(file.as_raw_fd(), ffi::LOCK_EX | ffi::LOCK_NB) != 0 }
+}

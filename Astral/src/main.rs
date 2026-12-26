@@ -102,6 +102,81 @@ extern "C" fn handle_signal(_sig: i32) {
     RUNNING.store(false, Ordering::SeqCst);
 }
 
+fn is_astralopt_pid(pid: i32) -> bool {
+    let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let Some(first) = raw.split(|&b| b == 0).next() else {
+        return false;
+    };
+    let cmd = String::from_utf8_lossy(first);
+    cmd.rsplit('/').next() == Some("AstralOpt")
+}
+
+fn pid_alive(pid: i32) -> bool {
+    pid > 0 && std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn wait_stopped(old_pid: i32, max_wait_ms: u64) -> bool {
+    let steps = (max_wait_ms / 50).max(1);
+    for _ in 0..steps {
+        if !lock::is_locked() && !pid_alive(old_pid) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    !lock::is_locked() && !pid_alive(old_pid)
+}
+
+/// Detaches into a standalone helper, stops the running AstralOpt daemon
+/// (SIGTERM -> graceful wait -> SIGKILL fallback), and launches a fresh instance.
+fn restart_daemon() -> ! {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            logerr!("astralopt: --restart: cannot resolve current_exe: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    if unsafe { ffi::daemon(0, 0) } != 0 {
+        logwarn!("astralopt: --restart: daemon() failed, continuing in foreground");
+    }
+
+    let self_pid = std::process::id() as i32;
+    if let Some(old_pid) = lock::read_lock_pid() {
+        if old_pid != self_pid && is_astralopt_pid(old_pid) {
+            logln!("astralopt: --restart: stopping existing daemon (pid={old_pid})");
+            unsafe {
+                ffi::kill(old_pid, ffi::SIGTERM);
+            }
+            if !wait_stopped(old_pid, 5_000) {
+                logwarn!("astralopt: --restart: pid={old_pid} did not exit after SIGTERM, sending SIGKILL");
+                unsafe {
+                    ffi::kill(old_pid, ffi::SIGKILL);
+                }
+                let _ = wait_stopped(old_pid, 1_000);
+            }
+        }
+    }
+
+    match std::process::Command::new(&exe)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => {
+            logln!("astralopt: --restart: launched new instance (helper pid={})", child.id());
+            std::process::exit(0);
+        }
+        Err(e) => {
+            logerr!("astralopt: --restart: failed to spawn {}: {e}", exe.display());
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     if unsafe { ffi::geteuid() } != 0 {
         logerr!("astralopt: must run as root");
@@ -110,6 +185,10 @@ fn main() {
 
     // Must exist before daemon() so log + lock files can be created.
     let _ = fs::create_dir_all(CONFIG_DIR);
+
+    if std::env::args().skip(1).any(|a| a == "--restart") {
+        restart_daemon();
+    }
 
     // stdio -> /dev/null; we have our own persistent logger.
     if unsafe { ffi::daemon(0, 0) } != 0 {
@@ -178,7 +257,7 @@ fn main() {
         logln!("astralopt: MediaTek FPSGO hard-migrate available");
     }
 
-    let native_monitor = monitor::start(CONFIG_DIR);
+    let native_monitor = monitor::start(CONFIG_DIR, policy.bg_timeout_sec);
 
     let mut cache = TidCache::new();
     let mut last_seen_pkg = String::new();
@@ -239,6 +318,7 @@ fn main() {
 
         if !active && had_active_game {
             logln!("astralopt: no active game (gameinfo empty/stale)");
+            sched.restore_all();
             last_seen_pkg.clear();
             had_active_game = false;
         }

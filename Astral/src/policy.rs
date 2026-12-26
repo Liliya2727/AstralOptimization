@@ -56,6 +56,7 @@ pub struct Policy {
     pub uclamp_all_min: u32,
     pub stune_prime_boost: u32,
     pub stune_big_boost: u32,
+    pub bg_timeout_sec: u64,
 }
 
 impl Default for Policy {
@@ -71,6 +72,7 @@ impl Default for Policy {
             uclamp_all_min: 0,
             stune_prime_boost: 50,
             stune_big_boost: 20,
+            bg_timeout_sec: 0,
         }
     }
 }
@@ -120,6 +122,11 @@ impl Policy {
                     p.stune_prime_boost = parse_pct(v, p.stune_prime_boost)
                 }
                 "stune_big_boost" => p.stune_big_boost = parse_pct(v, p.stune_big_boost),
+                "bg_timeout_sec" => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        p.bg_timeout_sec = n;
+                    }
+                }
                 _ => {}
             }
         }
@@ -190,6 +197,7 @@ uclamp_big_min=128           # default: 256
 uclamp_all_min=64            # default: 0
 stune_prime_boost=80         # default: 50
 stune_big_boost=10           # default: 20
+bg_timeout_sec=45            # default: 0
 ";
         let p = Policy::parse_str(cfg);
         assert!(!p.rt_enable);
@@ -202,5 +210,6 @@ stune_big_boost=10           # default: 20
         assert_eq!(p.uclamp_all_min, 64);
         assert_eq!(p.stune_prime_boost, 80);
         assert_eq!(p.stune_big_boost, 10);
+        assert_eq!(p.bg_timeout_sec, 45);
     }
 }

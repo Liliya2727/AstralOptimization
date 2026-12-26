@@ -98,6 +98,7 @@ unsafe extern "C" {
 // ---------------------------------------------------------------------------
 
 pub const SIGINT: i32 = 2;
+pub const SIGKILL: i32 = 9;
 pub const SIGPIPE: i32 = 13;
 pub const SIGTERM: i32 = 15;
 
@@ -110,6 +111,7 @@ pub const LOCK_NB: i32 = 4;
 
 unsafe extern "C" {
     pub fn signal(sig: i32, handler: usize) -> usize;
+    pub fn kill(pid: i32, sig: i32) -> i32;
     pub fn geteuid() -> u32;
     pub fn daemon(nochdir: i32, noclose: i32) -> i32;
     pub fn flock(fd: i32, operation: i32) -> i32;

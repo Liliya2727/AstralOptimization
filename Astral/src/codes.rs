@@ -31,6 +31,7 @@ pub struct Codes {
     pub proc_died: u32,
     pub pm_name_for_uid: u32,
     pub focused_task: u32,
+    pub power_interactive: u32,
 }
 
 static CODES: OnceLock<Codes> = OnceLock::new();
@@ -43,13 +44,14 @@ pub fn set_codes(c: Codes) {
     let _ = CODES.set(c);
 }
 
-const Q: [&str; 6] = [
+const Q: [&str; 7] = [
     "android.app.IActivityManager.Stub::TRANSACTION_registerProcessObserver",
     "android.app.IProcessObserver.Stub::TRANSACTION_onForegroundActivitiesChanged",
     "android.app.IProcessObserver.Stub::TRANSACTION_onProcessStarted",
     "android.app.IProcessObserver.Stub::TRANSACTION_onProcessDied",
     "android.content.pm.IPackageManager.Stub::TRANSACTION_getNameForUid",
     "android.app.IActivityTaskManager.Stub::TRANSACTION_getFocusedRootTaskInfo",
+    "android.os.IPowerManager.Stub::TRANSACTION_isInteractive",
 ];
 
 // Android 10-11 name for getFocusedRootTaskInfo.
@@ -101,6 +103,7 @@ fn parse_codes(text: &str) -> Option<Codes> {
             let root = get(Q[5]);
             if root != 0 { root } else { get(FOCUSED_STACK_Q) }
         },
+        power_interactive: get(Q[6]),
     };
     // We need at least either the IProcessObserver set OR focused_task to track focus.
     let observer_ok = c.reg_observer != 0 && c.fg_activities != 0 && c.proc_died != 0;
@@ -144,12 +147,13 @@ pub fn load_codes(config_dir: &str) -> Option<Codes> {
         && let Some(c) = parse_codes(&text)
     {
         logln!(
-            "astralopt: transaction codes from cache (reg={} fg={} died={} pm={} focus={})",
+            "astralopt: transaction codes from cache (reg={} fg={} died={} pm={} focus={} pwr={})",
             c.reg_observer,
             c.fg_activities,
             c.proc_died,
             c.pm_name_for_uid,
-            c.focused_task
+            c.focused_task,
+            c.power_interactive
         );
         return Some(c);
     }
@@ -166,13 +170,14 @@ pub fn load_codes(config_dir: &str) -> Option<Codes> {
         logwarn!("astralopt: failed to save codes cache {cache}: {e}");
     }
     logln!(
-        "astralopt: resolved transaction codes in {} ms (reg={} fg={} died={} pm={} focus={})",
+        "astralopt: resolved transaction codes in {} ms (reg={} fg={} died={} pm={} focus={} pwr={})",
         t0.elapsed().as_millis(),
         c.reg_observer,
         c.fg_activities,
         c.proc_died,
         c.pm_name_for_uid,
-        c.focused_task
+        c.focused_task,
+        c.power_interactive
     );
     Some(c)
 }
