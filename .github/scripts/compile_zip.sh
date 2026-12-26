@@ -48,10 +48,10 @@ need_integrity=(
 #     numeric and isn't guaranteed to sort correctly.
 version="$(tr -d '\n\r ' < version)"
 short_sha="$(git rev-parse --short=7 HEAD)"
-release_code="release"
-file_version="$version-$short_sha-$release_code"
-full_version="$version ($short_sha-$release_code)"
 version_code="$(git rev-list --count HEAD)"
+release_code="$version_code-$short_sha-release"
+file_version="$version-$release_code"
+full_version="$version ($release_code)"
 
 rm -rf mainfiles
 mkdir -p mainfiles/META-INF/com/google/android
@@ -108,3 +108,7 @@ cd ./mainfiles || {
 }
 
 zip -r9 ../"$zipName" . -x '*placeholder*' '.shellcheckrc'
+zip -z ../"$zipName" <<EOF
+$file_version
+Build Date $(date +"%a %b %d %H:%M:%S %Z %Y")
+EOF
