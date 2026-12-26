@@ -41,6 +41,10 @@ pub struct DynamicProfiler {
     /// TIDs already promoted dynamically; survives `force` refresh so they are
     /// not wiped back to `CACHE_SKIP` and re-promoted every 3 seconds.
     promoted: HashMap<i32, Cluster>,
+    /// Thread `comm` names learned from previous sessions (or promoted in this
+    /// session) so they are promoted to `Big` immediately on cycle 1.
+    learned_comms: HashSet<String>,
+    promoted_comms: Vec<String>,
 }
 
 impl DynamicProfiler {
@@ -50,6 +54,8 @@ impl DynamicProfiler {
             last_sample: None,
             prev_ticks: HashMap::new(),
             promoted: HashMap::new(),
+            learned_comms: HashSet::new(),
+            promoted_comms: Vec::new(),
         }
     }
 
@@ -60,10 +66,32 @@ impl DynamicProfiler {
         self.enabled = enabled;
     }
 
+    pub fn seed_comms(&mut self, comms: &[String]) {
+        self.learned_comms.clear();
+        for c in comms {
+            if !c.is_empty() {
+                self.learned_comms.insert(c.clone());
+            }
+        }
+    }
+
+    pub fn promoted_comms(&self) -> &[String] {
+        &self.promoted_comms
+    }
+
     pub fn reset(&mut self) {
         self.last_sample = None;
         self.prev_ticks.clear();
         self.promoted.clear();
+        self.learned_comms.clear();
+        self.promoted_comms.clear();
+    }
+
+    fn reset_cycle_state(&mut self) {
+        self.last_sample = None;
+        self.prev_ticks.clear();
+        self.promoted.clear();
+        self.promoted_comms.clear();
     }
 
     fn due(&self, now: Instant) -> bool {
@@ -228,7 +256,7 @@ pub fn tune_game_threads(
 ) -> TuneStats {
     let new_game = cache.begin_cycle(pkg);
     if new_game {
-        profiler.reset();
+        profiler.reset_cycle_state();
     }
     let now = Instant::now();
     let sample_dynamic = profiler.due(now);
@@ -351,6 +379,9 @@ fn tune_pid(
         if cluster == Cluster::Skip {
             if let Some(&promoted) = profiler.promoted.get(&tid) {
                 cluster = promoted;
+            } else if profiler.enabled && profiler.learned_comms.contains(&comm) {
+                cluster = Cluster::Big;
+                profiler.promoted.insert(tid, cluster);
             } else {
                 if prime_tids.contains(&tid)
                     && move_thread_cpu(tid, Cluster::All, cpuset_ready, masks)
@@ -413,6 +444,9 @@ fn tune_pid(
                     ticks
                 );
                 profiler.promoted.insert(tid, cluster);
+                if !comm.is_empty() && !profiler.promoted_comms.iter().any(|c| c == &comm) {
+                    profiler.promoted_comms.push(comm);
+                }
                 cache.put(tid, cluster.cache_byte());
                 st.written += 1;
             } else {

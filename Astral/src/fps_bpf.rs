@@ -693,6 +693,8 @@ pub struct FpsController {
     heavy_jank_ticks: u32,
     rt_stable_ticks: u32,
     rt_boosted: bool,
+    stable_scale_ewma: u32,
+    stable_samples: u32,
     recent_fps: Vec<u32>,
 }
 
@@ -711,6 +713,8 @@ impl FpsController {
             heavy_jank_ticks: 0,
             rt_stable_ticks: 0,
             rt_boosted: false,
+            stable_scale_ewma: 100,
+            stable_samples: 0,
             recent_fps: Vec::with_capacity(32),
         }
     }
@@ -720,6 +724,23 @@ impl FpsController {
         if !enabled {
             self.reset();
         }
+    }
+
+    /// Seeds the controller from a previously learned per-game profile so the
+    /// session starts at the right target FPS and sweet-spot uclamp scale.
+    pub fn seed_from_profile(&mut self, target_fps: u32, scale_pct: u32) {
+        self.target_fps = target_fps.clamp(30, 144);
+        self.scale_pct = scale_pct.clamp(SCALE_MIN_PCT, SCALE_MAX_PCT);
+        self.stable_scale_ewma = self.scale_pct;
+        if let Some(ref bpf) = self.bpf {
+            bpf.set_jank_threshold_ns(jank_threshold_ns(self.target_fps));
+        }
+    }
+
+    /// Returns `(target_fps, ewma_sweet_spot_scale)` if enough stable gameplay
+    /// samples were observed during this session.
+    pub fn learned_summary(&self) -> Option<(u32, u32)> {
+        (self.stable_samples >= 5).then_some((self.target_fps, self.stable_scale_ewma))
     }
 
     pub fn reset(&mut self) {
@@ -735,6 +756,8 @@ impl FpsController {
         self.heavy_jank_ticks = 0;
         self.rt_stable_ticks = 0;
         self.rt_boosted = false;
+        self.stable_scale_ewma = 100;
+        self.stable_samples = 0;
         self.recent_fps.clear();
     }
 
@@ -840,6 +863,12 @@ impl FpsController {
                 self.scale_pct = (self.scale_pct + SCALE_STEP_UP).min(SCALE_MAX_PCT);
             } else {
                 self.stable_ticks += 1;
+                self.stable_samples = self.stable_samples.saturating_add(1);
+                self.stable_scale_ewma = if self.stable_samples == 1 {
+                    self.scale_pct
+                } else {
+                    (self.stable_scale_ewma * 3 + self.scale_pct) / 4
+                };
                 if self.stable_ticks >= STABLE_TICKS_FOR_STEP_DOWN {
                     self.stable_ticks = 0;
                     self.scale_pct = self
@@ -948,6 +977,8 @@ format:
             heavy_jank_ticks: 0,
             rt_stable_ticks: 0,
             rt_boosted: false,
+            stable_scale_ewma: 100,
+            stable_samples: 0,
             recent_fps: Vec::new(),
         };
         // 5 consecutive stable 60 FPS ticks -> steps down to 90%.

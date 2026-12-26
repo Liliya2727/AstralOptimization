@@ -60,6 +60,7 @@ mod fps_bpf;
 mod fpsgo;
 mod game_detect;
 mod gameinfo;
+mod learned;
 mod lock;
 mod log;
 mod module_prop;
@@ -82,6 +83,7 @@ use crate::cache::TidCache;
 use crate::cpuset::BgIsolator;
 use crate::fps_bpf::FpsController;
 use crate::gameinfo::{find_pids, read_gameinfo};
+use crate::learned::LearnedStore;
 use crate::lock::acquire_lock;
 use crate::log::LOG_PATH;
 use crate::module_prop::{desc_alive, update_module_description, DESC_STOPPED};
@@ -309,6 +311,7 @@ fn main() {
     let mut thermal = ThermalGuard::new(policy.thermal_limit_c);
     let mut profiler = DynamicProfiler::new(policy.dynamic_threads);
     let mut fps_ctrl = FpsController::new(&topo.all, policy.adaptive_uclamp);
+    let mut learned = LearnedStore::load();
 
     let fpsgo_available = fpsgo::available();
     if fpsgo_available {
@@ -339,7 +342,18 @@ fn main() {
             if !pids.is_empty() {
                 active = true;
 
-                if !had_active_game {
+                if !had_active_game || gi.pkg != last_seen_pkg {
+                    if had_active_game && !last_seen_pkg.is_empty() && gi.pkg != last_seen_pkg {
+                        learned.update_and_save(
+                            &last_seen_pkg,
+                            fps_ctrl.learned_summary(),
+                            profiler.promoted_comms(),
+                        );
+                        fps_ctrl.reset();
+                        profiler.reset();
+                        sched.set_rt_boost(false);
+                        sched.set_uclamp_scale(100);
+                    }
                     let cur_mtime = Policy::config_mtime();
                     if cur_mtime != config_mtime {
                         config_mtime = cur_mtime;
@@ -356,6 +370,22 @@ fn main() {
                         }
                         monitor::set_bg_timeout(policy.bg_timeout_sec);
                         logln!("astralopt: reloaded tune.conf for new game session");
+                    }
+                    if let Some(prof) = learned.get(&gi.pkg) {
+                        if policy.adaptive_uclamp {
+                            fps_ctrl.seed_from_profile(prof.target_fps, prof.uclamp_scale);
+                            sched.set_uclamp_scale(prof.uclamp_scale);
+                        }
+                        if policy.dynamic_threads {
+                            profiler.seed_comms(&prof.big_comms);
+                        }
+                        logln!(
+                            "astralopt: loaded learned profile {} (target={}fps scale={}% comms={})",
+                            gi.pkg,
+                            prof.target_fps,
+                            prof.uclamp_scale,
+                            prof.big_comms.len()
+                        );
                     }
                     walt.on_game_enter();
                     bg_iso.on_game_enter();
@@ -422,6 +452,11 @@ fn main() {
 
         if !active && had_active_game {
             logln!("astralopt: session end {} (gameinfo empty/stale)", last_seen_pkg);
+            learned.update_and_save(
+                &last_seen_pkg,
+                fps_ctrl.learned_summary(),
+                profiler.promoted_comms(),
+            );
             sched.restore_all();
             sched.set_thermal_backoff(false);
             sched.set_rt_boost(false);
@@ -437,6 +472,15 @@ fn main() {
 
         let sleep = if active { ACTIVE_POLL_SEC } else { IDLE_POLL_SEC };
         thread::sleep(Duration::from_secs(sleep));
+    }
+
+    // Persist active session learning before shutdown.
+    if had_active_game && !last_seen_pkg.is_empty() {
+        learned.update_and_save(
+            &last_seen_pkg,
+            fps_ctrl.learned_summary(),
+            profiler.promoted_comms(),
+        );
     }
 
     // Return RT policies, uclamp, nice, ioprio, WALT, and background cpusets.
