@@ -668,9 +668,9 @@ impl Drop for FpsBpf {
 const TARGET_BUCKETS: &[u32] = &[30, 45, 60, 90, 120, 144];
 const SCALE_MIN_PCT: u32 = 35;
 const SCALE_MAX_PCT: u32 = 125;
-const SCALE_STEP_DOWN: u32 = 10;
-const SCALE_STEP_UP: u32 = 20;
+const SCALE_STEP_DOWN: u32 = 8;
 const STABLE_TICKS_FOR_STEP_DOWN: u32 = 5;
+const IDLE_TICKS_FOR_DROP: u32 = 3;
 const RT_ESCALATE_TICKS: u32 = 2;
 const RT_RELAX_TICKS: u32 = 8;
 
@@ -689,6 +689,8 @@ pub struct FpsController {
     last_janks: u64,
     target_fps: u32,
     stable_ticks: u32,
+    idle_ticks: u32,
+    pi_integral: f32,
     scale_pct: u32,
     heavy_jank_ticks: u32,
     rt_stable_ticks: u32,
@@ -709,6 +711,8 @@ impl FpsController {
             last_janks: 0,
             target_fps: 60,
             stable_ticks: 0,
+            idle_ticks: 0,
+            pi_integral: 0.0,
             scale_pct: 100,
             heavy_jank_ticks: 0,
             rt_stable_ticks: 0,
@@ -752,6 +756,8 @@ impl FpsController {
         self.last_janks = 0;
         self.target_fps = 60;
         self.stable_ticks = 0;
+        self.idle_ticks = 0;
+        self.pi_integral = 0.0;
         self.scale_pct = 100;
         self.heavy_jank_ticks = 0;
         self.rt_stable_ticks = 0;
@@ -848,20 +854,33 @@ impl FpsController {
         let prev_rt = self.rt_boosted;
 
         if fps < 15 {
-            // Loading / menu idle: relax boost & drop RT escalation so SoC cools down.
+            // Loading / menu idle: drop RT immediately, and jump scale to floor
+            // once idle persists for IDLE_TICKS_FOR_DROP seconds (avoids 7x force refreshes).
             self.stable_ticks = 0;
             self.heavy_jank_ticks = 0;
             self.rt_stable_ticks = 0;
+            self.pi_integral = 0.0;
             self.rt_boosted = false;
-            self.scale_pct = self.scale_pct.saturating_sub(SCALE_STEP_DOWN).max(SCALE_MIN_PCT);
+            self.idle_ticks = self.idle_ticks.saturating_add(1);
+            if self.idle_ticks >= IDLE_TICKS_FOR_DROP {
+                self.scale_pct = SCALE_MIN_PCT;
+            }
         } else {
+            self.idle_ticks = 0;
             let ok_floor = (self.target_fps * 95) / 100;
             let heavy_floor = (self.target_fps * 85) / 100;
             if fps < ok_floor || jank_delta > 0 {
                 self.stable_ticks = 0;
                 self.rt_stable_ticks = 0;
-                self.scale_pct = (self.scale_pct + SCALE_STEP_UP).min(SCALE_MAX_PCT);
+                let target_f = self.target_fps.max(1) as f32;
+                let fps_deficit = ((target_f - fps as f32) / target_f).max(0.0);
+                let jank_term = (jank_delta as f32 * 0.04).min(0.40);
+                let err = (fps_deficit + jank_term).min(1.0);
+                self.pi_integral = (self.pi_integral + err * 0.5).min(1.0);
+                let step = (err * 80.0 + self.pi_integral * 15.0).round().clamp(5.0, 35.0) as u32;
+                self.scale_pct = (self.scale_pct + step).min(SCALE_MAX_PCT);
             } else {
+                self.pi_integral = (self.pi_integral * 0.6).max(0.0);
                 self.stable_ticks += 1;
                 self.stable_samples = self.stable_samples.saturating_add(1);
                 self.stable_scale_ewma = if self.stable_samples == 1 {
@@ -963,9 +982,8 @@ format:
         assert_eq!(prog[prog.len() - 1].code, 0x95); // EXIT
     }
 
-    #[test]
-    fn adaptive_controller_steps_down_when_stable_and_up_on_drop() {
-        let mut ctrl = FpsController {
+    fn test_ctrl() -> FpsController {
+        FpsController {
             enabled: true,
             bpf: None,
             last_time: None,
@@ -973,6 +991,8 @@ format:
             last_janks: 0,
             target_fps: 60,
             stable_ticks: 0,
+            idle_ticks: 0,
+            pi_integral: 0.0,
             scale_pct: 100,
             heavy_jank_ticks: 0,
             rt_stable_ticks: 0,
@@ -980,24 +1000,47 @@ format:
             stable_scale_ewma: 100,
             stable_samples: 0,
             recent_fps: Vec::new(),
-        };
-        // 5 consecutive stable 60 FPS ticks -> steps down to 90%.
+        }
+    }
+
+    #[test]
+    fn adaptive_controller_steps_down_when_stable_and_up_on_drop() {
+        let mut ctrl = test_ctrl();
+        // 5 consecutive stable 60 FPS ticks -> steps down to 92%.
         for _ in 0..4 {
             assert_eq!(ctrl.step_policy(60, 0).scale_pct, None);
         }
-        assert_eq!(ctrl.step_policy(60, 0).scale_pct, Some(90));
-        // Heavy drop twice -> steps up uclamp & escalates RT to PrimeBig.
+        assert_eq!(ctrl.step_policy(60, 0).scale_pct, Some(92));
+        // Heavy drop twice -> PI ramps uclamp & escalates RT to PrimeBig.
         let u1 = ctrl.step_policy(48, 3);
-        assert_eq!(u1.scale_pct, Some(110));
+        assert!(u1.scale_pct.unwrap() > 110);
         assert_eq!(u1.rt_boost, None);
         let u2 = ctrl.step_policy(48, 3);
-        assert_eq!(u2.scale_pct, Some(125));
+        assert_eq!(u2.scale_pct, Some(SCALE_MAX_PCT));
         assert_eq!(u2.rt_boost, Some(true));
         // 8 consecutive stable 60 FPS ticks -> relaxes RT back to Prime.
         for _ in 0..7 {
             assert_eq!(ctrl.step_policy(60, 0).rt_boost, None);
         }
         assert_eq!(ctrl.step_policy(60, 0).rt_boost, Some(false));
+    }
+
+    #[test]
+    fn pi_controller_is_proportional_and_idle_debounces() {
+        let mut mild = test_ctrl();
+        mild.scale_pct = 60;
+        let mild_step = mild.step_policy(56, 0).scale_pct.unwrap() - 60;
+
+        let mut severe = test_ctrl();
+        severe.scale_pct = 60;
+        let severe_step = severe.step_policy(35, 5).scale_pct.unwrap() - 60;
+        assert!(severe_step > mild_step * 2);
+
+        // Idle debounce: no change for first 2 ticks, single jump to floor on tick 3.
+        let mut idle = test_ctrl();
+        assert_eq!(idle.step_policy(0, 0).scale_pct, None);
+        assert_eq!(idle.step_policy(0, 0).scale_pct, None);
+        assert_eq!(idle.step_policy(0, 0).scale_pct, Some(SCALE_MIN_PCT));
     }
 
     #[test]
