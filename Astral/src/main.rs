@@ -180,7 +180,54 @@ fn restart_daemon() -> ! {
     }
 }
 
+/// Prints a human-readable snapshot of the running daemon, active game, and
+/// current `tune.conf` policy. Exits 0 if the daemon is running, 1 otherwise.
+fn print_status() -> ! {
+    let locked = lock::is_locked();
+    let pid = lock::read_lock_pid();
+    let running = locked && pid.is_some_and(|p| pid_alive(p) && is_astralopt_pid(p));
+
+    if running {
+        println!("status: running (pid={})", pid.unwrap_or(0));
+    } else if locked {
+        println!("status: running (pid={})", pid.unwrap_or(0));
+    } else {
+        println!("status: stopped");
+    }
+
+    match read_gameinfo() {
+        Some(gi) => println!("game: {} (pid={} uid={})", gi.pkg, gi.pid, gi.uid),
+        None => println!("game: none"),
+    }
+
+    let p = Policy::load();
+    println!(
+        "policy: rt={}({:?},p{}) walt={} boost={} uclamp(p/b/a/lmax)={}/{}/{}/{} nice={} ioprio={} dyn={} bg_iso={} thermal={}C bg_timeout={}s",
+        p.rt_enable as u8,
+        p.rt_scope,
+        p.rt_priority,
+        p.walt_enable as u8,
+        p.boost_enable as u8,
+        p.uclamp_prime_min,
+        p.uclamp_big_min,
+        p.uclamp_all_min,
+        p.uclamp_little_max,
+        p.nice_enable as u8,
+        p.ioprio_enable as u8,
+        p.dynamic_threads as u8,
+        p.bg_isolate as u8,
+        p.thermal_limit_c,
+        p.bg_timeout_sec
+    );
+
+    std::process::exit(if running || locked { 0 } else { 1 });
+}
+
 fn main() {
+    if std::env::args().skip(1).any(|a| a == "--status") {
+        print_status();
+    }
+
     if unsafe { ffi::geteuid() } != 0 {
         logerr!("astralopt: must run as root");
         std::process::exit(1);
