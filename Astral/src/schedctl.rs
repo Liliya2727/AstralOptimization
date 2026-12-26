@@ -62,6 +62,7 @@ pub struct SchedCtl {
     stune_boost: [u32; 4],
     nice_enable: bool,
     ioprio_enable: bool,
+    thermal_backoff: bool,
     /// TIDs whose policy/uclamp/nice we changed, so game exit/shutdown can undo it.
     touched: Mutex<HashSet<i32>>,
     /// TIDs whose I/O priority we changed.
@@ -118,6 +119,7 @@ impl SchedCtl {
             stune_boost: [0, policy.stune_big_boost, policy.stune_prime_boost, 0],
             nice_enable: policy.nice_enable,
             ioprio_enable: policy.ioprio_enable,
+            thermal_backoff: false,
             touched: Mutex::new(HashSet::new()),
             touched_io: Mutex::new(HashSet::new()),
             saved_stune: Mutex::new(Vec::new()),
@@ -199,8 +201,17 @@ impl SchedCtl {
         unsafe { ffi::syscall(ffi::NR_SCHED_SETATTR, tid as i64, ptr, 0i64) == 0 }
     }
 
+    pub fn set_thermal_backoff(&mut self, active: bool) {
+        self.thermal_backoff = active;
+    }
+
+    fn effective_uclamp_min(&self, idx: usize) -> u32 {
+        let base = self.uclamp[idx];
+        if self.thermal_backoff { base / 2 } else { base }
+    }
+
     fn wants_rt(&self, cluster: Cluster) -> bool {
-        if !self.rt_enable {
+        if !self.rt_enable || self.thermal_backoff {
             return false;
         }
         match self.rt_scope {
@@ -252,7 +263,7 @@ impl SchedCtl {
                 sched_runtime: 0,
                 sched_deadline: 0,
                 sched_period: 0,
-                sched_util_min: self.uclamp[idx],
+                sched_util_min: self.effective_uclamp_min(idx),
                 sched_util_max: self.uclamp_max[idx],
             };
             if want_rt {
@@ -409,6 +420,7 @@ mod tests {
             stune_boost: [0; 4],
             nice_enable: true,
             ioprio_enable: true,
+            thermal_backoff: false,
             touched: Mutex::new(HashSet::new()),
             touched_io: Mutex::new(HashSet::new()),
             saved_stune: Mutex::new(Vec::new()),
@@ -448,5 +460,17 @@ mod tests {
         assert_eq!(c.desired_nice(Cluster::Big, true), 0);
         assert_eq!(c.desired_nice(Cluster::Little, false), 10);
         assert_eq!(c.desired_nice(Cluster::All, false), 0);
+    }
+
+    #[test]
+    fn thermal_backoff_disables_rt_and_halves_uclamp() {
+        let mut c = ctl(RtScope::PrimeBig, true);
+        c.uclamp[2] = 512;
+        c.uclamp[1] = 256;
+        c.set_thermal_backoff(true);
+        assert!(!c.wants_rt(Cluster::Prime));
+        assert!(!c.wants_rt(Cluster::Big));
+        assert_eq!(c.effective_uclamp_min(2), 256);
+        assert_eq!(c.effective_uclamp_min(1), 128);
     }
 }

@@ -21,8 +21,91 @@ use crate::fpsgo;
 use crate::schedctl::SchedCtl;
 use crate::topology::{set_affinity, Masks};
 use crate::walt::Walt;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::time::{Duration, Instant};
+
+const DYNAMIC_SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
+/// Minimum utime+stime delta ticks (~5% CPU over 3s at USER_HZ=100) to promote
+/// an unclassified (`Skip`) thread dynamically.
+const DYNAMIC_MIN_TICKS: u64 = 15;
+const DYNAMIC_MAX_BIG_PROMOTIONS: usize = 3;
+
+/// Tracks CPU ticks of unclassified (`Skip`) threads so non-Unity/non-Unreal
+/// games and emulators still get their heaviest threads promoted to Prime/Big.
+pub struct DynamicProfiler {
+    enabled: bool,
+    last_sample: Option<Instant>,
+    prev_ticks: HashMap<i32, u64>,
+}
+
+impl DynamicProfiler {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            last_sample: None,
+            prev_ticks: HashMap::new(),
+        }
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if !enabled {
+            self.reset();
+        }
+        self.enabled = enabled;
+    }
+
+    pub fn reset(&mut self) {
+        self.last_sample = None;
+        self.prev_ticks.clear();
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.enabled
+            && self
+                .last_sample
+                .is_none_or(|t| now.duration_since(t) >= DYNAMIC_SAMPLE_INTERVAL)
+    }
+}
+
+/// Parses `utime + stime` (fields 14 and 15) from `/proc/<pid>/task/<tid>/stat`.
+fn parse_stat_cpu_ticks(stat: &str) -> Option<u64> {
+    let (_, after_comm) = stat.rsplit_once(')')?;
+    let mut fields = after_comm.split_whitespace();
+    // Fields after ')': 0=state, 1=ppid, ..., 11=utime (field 14), 12=stime (field 15).
+    let utime = fields.nth(11)?.parse::<u64>().ok()?;
+    let stime = fields.next()?.parse::<u64>().ok()?;
+    Some(utime.saturating_add(stime))
+}
+
+fn read_thread_cpu_ticks(pid: i32, tid: i32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")).ok()?;
+    parse_stat_cpu_ticks(&stat)
+}
+
+fn select_dynamic_promotions(
+    mut deltas: Vec<(i32, u64)>,
+    pid_has_prime: bool,
+) -> Vec<(i32, Cluster)> {
+    deltas.retain(|&(_, d)| d >= DYNAMIC_MIN_TICKS);
+    deltas.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+
+    let mut out = Vec::new();
+    let mut has_prime = pid_has_prime;
+    let mut big_count = 0usize;
+    for (tid, _) in deltas {
+        if !has_prime {
+            out.push((tid, Cluster::Prime));
+            has_prime = true;
+        } else if big_count < DYNAMIC_MAX_BIG_PROMOTIONS {
+            out.push((tid, Cluster::Big));
+            big_count += 1;
+        } else {
+            break;
+        }
+    }
+    out
+}
 
 fn read_thread_comm(pid: i32, tid: i32) -> String {
     match fs::read_to_string(format!("/proc/{}/task/{}/comm", pid, tid)) {
@@ -135,8 +218,15 @@ pub fn tune_game_threads(
     force: bool,
     sched: &SchedCtl,
     walt: &Walt,
+    profiler: &mut DynamicProfiler,
 ) -> TuneStats {
     let new_game = cache.begin_cycle(pkg);
+    if new_game {
+        profiler.reset();
+    }
+    let now = Instant::now();
+    let sample_dynamic = profiler.due(now);
+    let mut seen_dynamic: HashSet<i32> = HashSet::new();
     let prime_tids = prime_resident_tids(cpuset_ready);
     let mut st = TuneStats {
         matched: 0,
@@ -148,7 +238,17 @@ pub fn tune_game_threads(
     for &pid in pids {
         let written_before = st.written;
         tune_pid(
-            pid, cache, cpuset_ready, masks, force, &prime_tids, &mut st, sched, walt,
+            pid,
+            cache,
+            cpuset_ready,
+            masks,
+            force,
+            &prime_tids,
+            &mut st,
+            sched,
+            walt,
+            if sample_dynamic { Some(profiler) } else { None },
+            &mut seen_dynamic,
         );
 
         // FPSGO hard-migrate is per-pid; only nudge pids we actually touched.
@@ -157,10 +257,16 @@ pub fn tune_game_threads(
         }
     }
 
+    if sample_dynamic {
+        profiler.last_sample = Some(now);
+        profiler.prev_ticks.retain(|tid, _| seen_dynamic.contains(tid));
+    }
+
     cache.end_scan();
     st
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tune_pid(
     pid: i32,
     cache: &mut TidCache,
@@ -171,6 +277,8 @@ fn tune_pid(
     st: &mut TuneStats,
     sched: &SchedCtl,
     walt: &Walt,
+    mut profiler: Option<&mut DynamicProfiler>,
+    seen_dynamic: &mut HashSet<i32>,
 ) {
     let task_dir = format!("/proc/{}/task", pid);
     let entries = match fs::read_dir(&task_dir) {
@@ -199,6 +307,7 @@ fn tune_pid(
         .copied()
         .find(|&tid| cache.get(tid) == Cluster::Prime.cache_byte());
     let mut pid_has_prime = holder.is_some();
+    let mut skip_tids: Vec<i32> = Vec::new();
 
     for tid in tids {
         let cached = if force { 0 } else { cache.get(tid) };
@@ -210,6 +319,7 @@ fn tune_pid(
             {
                 st.written += 1;
             }
+            skip_tids.push(tid);
             continue;
         }
         // Any non-zero, non-skip cache byte means "already assigned":
@@ -231,6 +341,7 @@ fn tune_pid(
                 st.written += 1;
             }
             cache.put(tid, CACHE_SKIP);
+            skip_tids.push(tid);
             continue;
         }
 
@@ -246,6 +357,33 @@ fn tune_pid(
         } else {
             // not cached -> retried next cycle
             st.failed += 1;
+        }
+    }
+
+    // Dynamic fallback: promote the heaviest unclassified threads so custom
+    // engines & emulators still benefit from Prime/Big pinning.
+    if let Some(prof) = profiler.as_deref_mut() {
+        let mut deltas: Vec<(i32, u64)> = Vec::new();
+        for tid in skip_tids {
+            let Some(ticks) = read_thread_cpu_ticks(pid, tid) else {
+                continue;
+            };
+            seen_dynamic.insert(tid);
+            if let Some(prev) = prof.prev_ticks.insert(tid, ticks) {
+                let delta = ticks.saturating_sub(prev);
+                if delta >= DYNAMIC_MIN_TICKS {
+                    deltas.push((tid, delta));
+                }
+            }
+        }
+        for (tid, cluster) in select_dynamic_promotions(deltas, pid_has_prime) {
+            st.matched += 1;
+            if assign_thread(tid, cluster, IoHint::None, cpuset_ready, masks, sched, walt) {
+                cache.put(tid, cluster.cache_byte());
+                st.written += 1;
+            } else {
+                st.failed += 1;
+            }
         }
     }
 }
@@ -270,5 +408,33 @@ mod tests {
     #[test]
     fn prime_set_is_empty_when_cpuset_is_unavailable() {
         assert!(prime_resident_tids(false).is_empty());
+    }
+
+    #[test]
+    fn parses_proc_stat_cpu_ticks_with_spaces_in_comm() {
+        let stat = "1234 (My Game (Main)) R 1 2 3 4 5 6 7 8 9 10 150 25 0 0 20 0";
+        assert_eq!(parse_stat_cpu_ticks(stat), Some(175));
+    }
+
+    #[test]
+    fn dynamic_promotions_fill_prime_then_cap_big() {
+        let deltas = vec![(1, 5), (2, 80), (3, 40), (4, 30), (5, 25), (6, 20)];
+        assert_eq!(
+            select_dynamic_promotions(deltas.clone(), false),
+            vec![
+                (2, Cluster::Prime),
+                (3, Cluster::Big),
+                (4, Cluster::Big),
+                (5, Cluster::Big),
+            ]
+        );
+        assert_eq!(
+            select_dynamic_promotions(deltas, true),
+            vec![
+                (2, Cluster::Big),
+                (3, Cluster::Big),
+                (4, Cluster::Big),
+            ]
+        );
     }
 }

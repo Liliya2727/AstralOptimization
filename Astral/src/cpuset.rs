@@ -17,9 +17,10 @@
 use crate::classify::Cluster;
 use crate::topology::{core_list_to_csv, prime_or_big, CpuTopology};
 use crate::util::{mkdir_p, write_file};
-use crate::logwarn;
+use crate::{logln, logwarn};
 use std::fs;
 use std::io;
+use std::sync::Mutex;
 
 pub const CPUSET_ROOT: &str = "/dev/cpuset/AstralOpt";
 const CPUSET_TOP: &str = "/dev/cpuset";
@@ -92,4 +93,94 @@ pub fn assign_tid_to_cpuset(tid: i32, cluster: Cluster) -> io::Result<()> {
         }
     };
     write_file(&format!("{}/{}/tasks", CPUSET_ROOT, tier), &tid.to_string())
+}
+
+const BG_CPUSETS: &[&str] = &[
+    "/dev/cpuset/background",
+    "/dev/cpuset/system-background",
+];
+
+/// Temporarily pins Android's background cpusets to the little cluster while
+/// a game session is active, restoring their original CPU masks on exit.
+pub struct BgIsolator {
+    enabled: bool,
+    little_csv: String,
+    saved: Mutex<Vec<(String, String)>>,
+}
+
+impl BgIsolator {
+    pub fn new(topo: &CpuTopology, enabled: bool) -> Self {
+        Self {
+            enabled,
+            little_csv: core_list_to_csv(&topo.little),
+            saved: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if !enabled && self.enabled {
+            self.on_game_exit();
+        }
+        self.enabled = enabled;
+    }
+
+    fn cpus_attr_path(dir: &str) -> Option<String> {
+        for name in ["cpus", "cpuset.cpus"] {
+            let p = format!("{dir}/{name}");
+            if std::path::Path::new(&p).exists() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    pub fn on_game_enter(&self) {
+        if !self.enabled || self.little_csv.is_empty() {
+            return;
+        }
+        let Ok(mut saved) = self.saved.lock() else {
+            return;
+        };
+        if !saved.is_empty() {
+            return;
+        }
+        for dir in BG_CPUSETS {
+            let Some(path) = Self::cpus_attr_path(dir) else {
+                continue;
+            };
+            let Ok(orig) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if write_file(&path, &self.little_csv).is_ok() {
+                saved.push((path, orig.trim().to_string()));
+            }
+        }
+        if !saved.is_empty() {
+            logln!(
+                "astralopt: isolated {} background cpuset(s) to little ({})",
+                saved.len(),
+                self.little_csv
+            );
+        }
+    }
+
+    pub fn on_game_exit(&self) {
+        let Ok(mut saved) = self.saved.lock() else {
+            return;
+        };
+        if saved.is_empty() {
+            return;
+        }
+        let count = saved.len();
+        for (path, orig) in saved.drain(..) {
+            let _ = write_file(&path, &orig);
+        }
+        logln!("astralopt: restored {} background cpuset(s)", count);
+    }
+}
+
+impl Drop for BgIsolator {
+    fn drop(&mut self) {
+        self.on_game_exit();
+    }
 }

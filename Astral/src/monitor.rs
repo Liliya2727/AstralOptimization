@@ -849,13 +849,16 @@ fn start_focused_poller() {
 
 // ---------------- Public entrypoint ----------------
 
+/// Updates the background session timeout (called on `tune.conf` hot-reload).
+pub fn set_bg_timeout(bg_timeout_sec: u64) {
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    g.bg_timeout = (bg_timeout_sec > 0).then(|| Duration::from_secs(bg_timeout_sec));
+}
+
 /// Starts the native Binder game monitor inside AstralOpt.
 /// Returns `true` if binder monitoring is active.
 pub fn start(config_dir: &str, bg_timeout_sec: u64) -> bool {
-    {
-        let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        g.bg_timeout = (bg_timeout_sec > 0).then(|| Duration::from_secs(bg_timeout_sec));
-    }
+    set_bg_timeout(bg_timeout_sec);
 
     let Some(n) = binder::ndk() else {
         logerr!("astralopt: native monitor disabled (libbinder_ndk unavailable)");

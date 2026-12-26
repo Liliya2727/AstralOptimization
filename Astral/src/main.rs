@@ -65,6 +65,7 @@ mod module_prop;
 mod monitor;
 mod policy;
 mod schedctl;
+mod thermal;
 mod topology;
 mod tune;
 mod util;
@@ -77,14 +78,16 @@ use std::time::{Duration, Instant};
 
 use crate::android_ffi as ffi;
 use crate::cache::TidCache;
+use crate::cpuset::BgIsolator;
 use crate::gameinfo::{find_pids, read_gameinfo};
 use crate::lock::acquire_lock;
 use crate::log::LOG_PATH;
 use crate::module_prop::{desc_alive, update_module_description, DESC_STOPPED};
 use crate::policy::Policy;
 use crate::schedctl::SchedCtl;
+use crate::thermal::ThermalGuard;
 use crate::topology::{build_masks, detect_topology};
-use crate::tune::tune_game_threads;
+use crate::tune::{tune_game_threads, DynamicProfiler};
 use crate::walt::Walt;
 
 // logln! / logerr! are #[macro_export]ed from log.rs, so they already live in
@@ -252,6 +255,9 @@ fn main() {
     if !cpuset_ready {
         logwarn!("astralopt: cpuset setup failed, using sched_setaffinity fallback");
     }
+    let mut bg_iso = BgIsolator::new(&topo, policy.bg_isolate);
+    let mut thermal = ThermalGuard::new(policy.thermal_limit_c);
+    let mut profiler = DynamicProfiler::new(policy.dynamic_threads);
 
     let fpsgo_available = fpsgo::available();
     if fpsgo_available {
@@ -289,12 +295,21 @@ fn main() {
                         policy = Policy::load();
                         sched.update_policy(&policy);
                         walt.update_policy(&policy);
+                        bg_iso.set_enabled(policy.bg_isolate);
+                        thermal.update_limit(policy.thermal_limit_c);
+                        profiler.set_enabled(policy.dynamic_threads);
+                        monitor::set_bg_timeout(policy.bg_timeout_sec);
                         logln!("astralopt: reloaded tune.conf for new game session");
                     }
                     walt.on_game_enter();
+                    bg_iso.on_game_enter();
                 }
 
-                let force = last_refresh.elapsed() >= Duration::from_secs(REFRESH_SEC);
+                let mut force = last_refresh.elapsed() >= Duration::from_secs(REFRESH_SEC);
+                if let Some(backoff) = thermal.poll() {
+                    sched.set_thermal_backoff(backoff);
+                    force = true;
+                }
                 if force {
                     last_refresh = Instant::now();
                 }
@@ -309,6 +324,7 @@ fn main() {
                     force,
                     &sched,
                     &walt,
+                    &mut profiler,
                 );
 
                 // Log only on game change or real new assignments; periodic
@@ -332,7 +348,11 @@ fn main() {
         if !active && had_active_game {
             logln!("astralopt: no active game (gameinfo empty/stale)");
             sched.restore_all();
+            sched.set_thermal_backoff(false);
             walt.on_game_exit();
+            bg_iso.on_game_exit();
+            thermal.reset();
+            profiler.reset();
             last_seen_pkg.clear();
             had_active_game = false;
         }
@@ -341,9 +361,10 @@ fn main() {
         thread::sleep(Duration::from_secs(sleep));
     }
 
-    // Return RT policies, uclamp, nice, ioprio, and WALT to original values.
+    // Return RT policies, uclamp, nice, ioprio, WALT, and background cpusets.
     sched.restore_all();
     walt.on_game_exit();
+    bg_iso.on_game_exit();
 
     update_module_description(DESC_STOPPED);
 
