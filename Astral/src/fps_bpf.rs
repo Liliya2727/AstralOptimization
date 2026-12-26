@@ -522,7 +522,7 @@ pub struct FpsBpf {
     config_fd: i32,
     stats_fd: i32,
     prog_fd: i32,
-    perf_fds: Vec<i32>,
+    perf_fd: i32,
     active_targets: HashSet<u32>,
     sf_pid: u32,
 }
@@ -568,13 +568,10 @@ impl FpsBpf {
             return None;
         };
 
-        let mut perf_fds = Vec::new();
-        for &cpu in cpus {
-            if let Some(pfd) = attach_tracepoint_cpu(layout.id, prog_fd, cpu) {
-                perf_fds.push(pfd);
-            }
-        }
-        if perf_fds.is_empty() {
+        // For PERF_TYPE_TRACEPOINT + PERF_EVENT_IOC_SET_BPF with pid=-1,
+        // attaching once on a single online CPU hooks the tracepoint globally.
+        let attach_cpu = cpus.first().copied().unwrap_or(0);
+        let Some(perf_fd) = attach_tracepoint_cpu(layout.id, prog_fd, attach_cpu) else {
             logwarn!("astralopt: eBPF binder tracepoint attach failed, adaptive FPS disabled");
             unsafe {
                 ffi::close(prog_fd);
@@ -583,7 +580,7 @@ impl FpsBpf {
                 ffi::close(stats_fd);
             }
             return None;
-        }
+        };
 
         let _ = map_update(config_fd, &1u32, &FRAME_TRANSACTION_CODE);
         let sf_pid = surfaceflinger_pid().unwrap_or(0);
@@ -592,8 +589,7 @@ impl FpsBpf {
         }
 
         logln!(
-            "astralopt: eBPF binder FPS tracepoint active (cpus={} sf_pid={} tp_id={})",
-            perf_fds.len(),
+            "astralopt: eBPF binder FPS tracepoint active (sf_pid={} tp_id={})",
             sf_pid,
             layout.id
         );
@@ -603,7 +599,7 @@ impl FpsBpf {
             config_fd,
             stats_fd,
             prog_fd,
-            perf_fds,
+            perf_fd,
             active_targets: HashSet::new(),
             sf_pid,
         })
@@ -657,10 +653,8 @@ impl FpsBpf {
 impl Drop for FpsBpf {
     fn drop(&mut self) {
         self.clear_targets();
-        for &pfd in &self.perf_fds {
-            unsafe { ffi::close(pfd) };
-        }
         unsafe {
+            ffi::close(self.perf_fd);
             ffi::close(self.prog_fd);
             ffi::close(self.targets_fd);
             ffi::close(self.config_fd);

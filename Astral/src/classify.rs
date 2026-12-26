@@ -83,10 +83,16 @@ pub const THREAD_RULES: &[(&str, Cluster)] = &[
     ("CPUThread", Cluster::Big),
     ("GS", Cluster::Big),
     ("EE", Cluster::Big),
+    ("Job.Worker", Cluster::Big),
+    ("IL2CPP Threadpo", Cluster::Big),
+    ("CriManaDecodeTh", Cluster::Big),
+    ("UnityChoreograp", Cluster::Big),
     
     ("AsyncReadManager", Cluster::All),
     ("AssetLoader", Cluster::All),
     ("UnityPreload", Cluster::All),
+    ("Loading.Preload", Cluster::All),
+    ("Loading.AsyncRe", Cluster::All),
     ("Worker", Cluster::All),
     ("Job.worker", Cluster::All),
     ("mali-", Cluster::All),
@@ -122,6 +128,8 @@ const IO_HIGH_PREFIXES: &[&str] = &[
     "AsyncReadManager",
     "AssetLoader",
     "UnityPreload",
+    "Loading.Preload",
+    "Loading.AsyncRe",
     "GIOThreadPool",
 ];
 
@@ -220,12 +228,18 @@ mod tests {
         assert_eq!(classify_thread("RenderThread"), Cluster::Big);
         assert_eq!(classify_thread("UnityGfx"), Cluster::Big);
         assert_eq!(classify_thread("Godot"), Cluster::Big);
+        assert_eq!(classify_thread("Job.Worker 1"), Cluster::Big);
+        assert_eq!(classify_thread("IL2CPP Threadpo"), Cluster::Big);
+        assert_eq!(classify_thread("CriManaDecodeTh"), Cluster::Big);
+        assert_eq!(classify_thread("Loading.Preload"), Cluster::All);
         assert_eq!(classify_thread("some_random_thread"), Cluster::Skip);
     }
 
     #[test]
     fn io_hints_match_asset_and_log_threads() {
         assert_eq!(classify_io("AsyncReadManage"), IoHint::High);
+        assert_eq!(classify_io("Loading.Preload"), IoHint::High);
+        assert_eq!(classify_io("Loading.AsyncRe"), IoHint::High);
         assert_eq!(classify_io("AssetLoader"), IoHint::High);
         assert_eq!(classify_io("LogSender"), IoHint::Idle);
         assert_eq!(classify_io("UnityMain"), IoHint::None);

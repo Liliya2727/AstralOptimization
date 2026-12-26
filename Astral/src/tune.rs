@@ -38,6 +38,9 @@ pub struct DynamicProfiler {
     enabled: bool,
     last_sample: Option<Instant>,
     prev_ticks: HashMap<i32, u64>,
+    /// TIDs already promoted dynamically; survives `force` refresh so they are
+    /// not wiped back to `CACHE_SKIP` and re-promoted every 3 seconds.
+    promoted: HashMap<i32, Cluster>,
 }
 
 impl DynamicProfiler {
@@ -46,6 +49,7 @@ impl DynamicProfiler {
             enabled,
             last_sample: None,
             prev_ticks: HashMap::new(),
+            promoted: HashMap::new(),
         }
     }
 
@@ -59,6 +63,7 @@ impl DynamicProfiler {
     pub fn reset(&mut self) {
         self.last_sample = None;
         self.prev_ticks.clear();
+        self.promoted.clear();
     }
 
     fn due(&self, now: Instant) -> bool {
@@ -228,6 +233,7 @@ pub fn tune_game_threads(
     let now = Instant::now();
     let sample_dynamic = profiler.due(now);
     let mut seen_dynamic: HashSet<i32> = HashSet::new();
+    let mut alive_tids: HashSet<i32> = HashSet::new();
     let prime_tids = prime_resident_tids(cpuset_ready);
     let mut st = TuneStats {
         matched: 0,
@@ -248,8 +254,10 @@ pub fn tune_game_threads(
             &mut st,
             sched,
             walt,
-            if sample_dynamic { Some(profiler) } else { None },
+            profiler,
+            sample_dynamic,
             &mut seen_dynamic,
+            &mut alive_tids,
         );
 
         // FPSGO hard-migrate is per-pid; only nudge pids we actually touched.
@@ -258,6 +266,7 @@ pub fn tune_game_threads(
         }
     }
 
+    profiler.promoted.retain(|tid, _| alive_tids.contains(tid));
     if sample_dynamic {
         profiler.last_sample = Some(now);
         profiler.prev_ticks.retain(|tid, _| seen_dynamic.contains(tid));
@@ -278,8 +287,10 @@ fn tune_pid(
     st: &mut TuneStats,
     sched: &SchedCtl,
     walt: &Walt,
-    mut profiler: Option<&mut DynamicProfiler>,
+    profiler: &mut DynamicProfiler,
+    sample_dynamic: bool,
     seen_dynamic: &mut HashSet<i32>,
+    alive_tids: &mut HashSet<i32>,
 ) {
     let task_dir = format!("/proc/{}/task", pid);
     let entries = match fs::read_dir(&task_dir) {
@@ -298,6 +309,7 @@ fn tune_pid(
             _ => continue,
         };
         tids.push(tid);
+        alive_tids.insert(tid);
     }
 
     // Which thread already owns this process' prime slot? The cache byte is
@@ -335,15 +347,20 @@ fn tune_pid(
             continue;
         }
 
-        let cluster = classify_thread(&comm);
+        let mut cluster = classify_thread(&comm);
         if cluster == Cluster::Skip {
-            if prime_tids.contains(&tid) && move_thread_cpu(tid, Cluster::All, cpuset_ready, masks)
-            {
-                st.written += 1;
+            if let Some(&promoted) = profiler.promoted.get(&tid) {
+                cluster = promoted;
+            } else {
+                if prime_tids.contains(&tid)
+                    && move_thread_cpu(tid, Cluster::All, cpuset_ready, masks)
+                {
+                    st.written += 1;
+                }
+                cache.put(tid, CACHE_SKIP);
+                skip_tids.push(tid);
+                continue;
             }
-            cache.put(tid, CACHE_SKIP);
-            skip_tids.push(tid);
-            continue;
         }
 
         let io_hint = classify_io(&comm);
@@ -363,15 +380,18 @@ fn tune_pid(
 
     // Dynamic fallback: promote the heaviest unclassified threads so custom
     // engines & emulators still benefit from Prime/Big pinning.
-    if let Some(prof) = profiler.as_deref_mut() {
+    if sample_dynamic {
         let mut deltas: Vec<(i32, u64)> = Vec::new();
         let mut delta_by_tid: HashMap<i32, u64> = HashMap::new();
         for tid in skip_tids {
+            if profiler.promoted.contains_key(&tid) {
+                continue;
+            }
             let Some(ticks) = read_thread_cpu_ticks(pid, tid) else {
                 continue;
             };
             seen_dynamic.insert(tid);
-            if let Some(prev) = prof.prev_ticks.insert(tid, ticks) {
+            if let Some(prev) = profiler.prev_ticks.insert(tid, ticks) {
                 let delta = ticks.saturating_sub(prev);
                 if delta >= DYNAMIC_MIN_TICKS {
                     deltas.push((tid, delta));
@@ -392,6 +412,7 @@ fn tune_pid(
                     cluster,
                     ticks
                 );
+                profiler.promoted.insert(tid, cluster);
                 cache.put(tid, cluster.cache_byte());
                 st.written += 1;
             } else {
