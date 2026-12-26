@@ -31,6 +31,7 @@ cd "$GITHUB_WORKSPACE" || {
 need_integrity=(
 	"mainfiles/AstralOpt"
 	"mainfiles/service.sh"
+	"mainfiles/action.sh"
 	"mainfiles/uninstall.sh"
 	"mainfiles/cleanup.sh"
 	"mainfiles/module.prop"
@@ -69,6 +70,7 @@ cp "$BIN_PATH" mainfiles/AstralOpt
 
 # Standard module files
 cp modules/service.sh mainfiles/
+cp modules/action.sh mainfiles/
 cp modules/uninstall.sh mainfiles/
 cp modules/verify.sh mainfiles/
 cp modules/cleanup.sh mainfiles/
