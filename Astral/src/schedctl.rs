@@ -63,6 +63,7 @@ pub struct SchedCtl {
     nice_enable: bool,
     ioprio_enable: bool,
     thermal_backoff: bool,
+    uclamp_scale_pct: u32,
     /// TIDs whose policy/uclamp/nice we changed, so game exit/shutdown can undo it.
     touched: Mutex<HashSet<i32>>,
     /// TIDs whose I/O priority we changed.
@@ -120,6 +121,7 @@ impl SchedCtl {
             nice_enable: policy.nice_enable,
             ioprio_enable: policy.ioprio_enable,
             thermal_backoff: false,
+            uclamp_scale_pct: 100,
             touched: Mutex::new(HashSet::new()),
             touched_io: Mutex::new(HashSet::new()),
             saved_stune: Mutex::new(Vec::new()),
@@ -205,9 +207,15 @@ impl SchedCtl {
         self.thermal_backoff = active;
     }
 
+    pub fn set_uclamp_scale(&mut self, pct: u32) {
+        self.uclamp_scale_pct = pct.clamp(25, 150);
+    }
+
     fn effective_uclamp_min(&self, idx: usize) -> u32 {
         let base = self.uclamp[idx];
-        if self.thermal_backoff { base / 2 } else { base }
+        let scaled = ((base as u64) * (self.uclamp_scale_pct as u64) / 100) as u32;
+        let capped = scaled.min(ffi::UCLAMP_MAX);
+        if self.thermal_backoff { capped / 2 } else { capped }
     }
 
     fn wants_rt(&self, cluster: Cluster) -> bool {
@@ -421,6 +429,7 @@ mod tests {
             nice_enable: true,
             ioprio_enable: true,
             thermal_backoff: false,
+            uclamp_scale_pct: 100,
             touched: Mutex::new(HashSet::new()),
             touched_io: Mutex::new(HashSet::new()),
             saved_stune: Mutex::new(Vec::new()),

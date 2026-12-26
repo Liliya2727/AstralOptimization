@@ -56,6 +56,7 @@ mod classify;
 mod codes;
 mod cpuset;
 mod dex;
+mod fps_bpf;
 mod fpsgo;
 mod game_detect;
 mod gameinfo;
@@ -79,6 +80,7 @@ use std::time::{Duration, Instant};
 use crate::android_ffi as ffi;
 use crate::cache::TidCache;
 use crate::cpuset::BgIsolator;
+use crate::fps_bpf::FpsController;
 use crate::gameinfo::{find_pids, read_gameinfo};
 use crate::lock::acquire_lock;
 use crate::log::LOG_PATH;
@@ -202,7 +204,7 @@ fn print_status() -> ! {
 
     let p = Policy::load();
     println!(
-        "policy: rt={}({:?},p{}) walt={} boost={} uclamp(p/b/a/lmax)={}/{}/{}/{} nice={} ioprio={} dyn={} bg_iso={} thermal={}C bg_timeout={}s",
+        "policy: rt={}({:?},p{}) walt={} boost={} uclamp(p/b/a/lmax)={}/{}/{}/{} nice={} ioprio={} dyn={} adp={} bg_iso={} thermal={}C bg_timeout={}s",
         p.rt_enable as u8,
         p.rt_scope,
         p.rt_priority,
@@ -215,6 +217,7 @@ fn print_status() -> ! {
         p.nice_enable as u8,
         p.ioprio_enable as u8,
         p.dynamic_threads as u8,
+        p.adaptive_uclamp as u8,
         p.bg_isolate as u8,
         p.thermal_limit_c,
         p.bg_timeout_sec
@@ -305,6 +308,7 @@ fn main() {
     let mut bg_iso = BgIsolator::new(&topo, policy.bg_isolate);
     let mut thermal = ThermalGuard::new(policy.thermal_limit_c);
     let mut profiler = DynamicProfiler::new(policy.dynamic_threads);
+    let mut fps_ctrl = FpsController::new(&topo.all, policy.adaptive_uclamp);
 
     let fpsgo_available = fpsgo::available();
     if fpsgo_available {
@@ -345,16 +349,34 @@ fn main() {
                         bg_iso.set_enabled(policy.bg_isolate);
                         thermal.update_limit(policy.thermal_limit_c);
                         profiler.set_enabled(policy.dynamic_threads);
+                        fps_ctrl.set_enabled(policy.adaptive_uclamp);
+                        if !policy.adaptive_uclamp {
+                            sched.set_uclamp_scale(100);
+                        }
                         monitor::set_bg_timeout(policy.bg_timeout_sec);
                         logln!("astralopt: reloaded tune.conf for new game session");
                     }
                     walt.on_game_enter();
                     bg_iso.on_game_enter();
+                    logln!(
+                        "astralopt: session start {} (pid={}, {} proc(s), dyn={}, adp={}, bg_iso={}, thermal={}C)",
+                        gi.pkg,
+                        gi.pid,
+                        pids.len(),
+                        policy.dynamic_threads,
+                        policy.adaptive_uclamp,
+                        policy.bg_isolate,
+                        policy.thermal_limit_c
+                    );
                 }
 
                 let mut force = last_refresh.elapsed() >= Duration::from_secs(REFRESH_SEC);
                 if let Some(backoff) = thermal.poll() {
                     sched.set_thermal_backoff(backoff);
+                    force = true;
+                }
+                if let Some(scale_pct) = fps_ctrl.tick(&pids) {
+                    sched.set_uclamp_scale(scale_pct);
                     force = true;
                 }
                 if force {
@@ -393,13 +415,15 @@ fn main() {
         }
 
         if !active && had_active_game {
-            logln!("astralopt: no active game (gameinfo empty/stale)");
+            logln!("astralopt: session end {} (gameinfo empty/stale)", last_seen_pkg);
             sched.restore_all();
             sched.set_thermal_backoff(false);
+            sched.set_uclamp_scale(100);
             walt.on_game_exit();
             bg_iso.on_game_exit();
             thermal.reset();
             profiler.reset();
+            fps_ctrl.reset();
             last_seen_pkg.clear();
             had_active_game = false;
         }

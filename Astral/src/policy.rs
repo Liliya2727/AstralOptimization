@@ -61,6 +61,7 @@ pub struct Policy {
     pub nice_enable: bool,
     pub ioprio_enable: bool,
     pub dynamic_threads: bool,
+    pub adaptive_uclamp: bool,
     pub bg_isolate: bool,
     pub thermal_limit_c: u32,
     pub bg_timeout_sec: u64,
@@ -83,6 +84,7 @@ impl Default for Policy {
             nice_enable: true,
             ioprio_enable: true,
             dynamic_threads: true,
+            adaptive_uclamp: true,
             bg_isolate: true,
             thermal_limit_c: 43,
             bg_timeout_sec: 0,
@@ -145,6 +147,7 @@ impl Policy {
                 "nice" => p.nice_enable = parse_bool(v, p.nice_enable),
                 "ioprio" => p.ioprio_enable = parse_bool(v, p.ioprio_enable),
                 "dynamic_threads" => p.dynamic_threads = parse_bool(v, p.dynamic_threads),
+                "adaptive_uclamp" => p.adaptive_uclamp = parse_bool(v, p.adaptive_uclamp),
                 "bg_isolate" => p.bg_isolate = parse_bool(v, p.bg_isolate),
                 "thermal_limit_c" => {
                     if let Ok(n) = v.parse::<u32>() {
@@ -230,6 +233,7 @@ stune_big_boost=10           # default: 20
 nice=0                       # default: 1
 ioprio=off                   # default: 1
 dynamic_threads=0            # default: 1
+adaptive_uclamp=off          # default: 1
 bg_isolate=false             # default: 1
 thermal_limit_c=45           # default: 43
 bg_timeout_sec=45            # default: 0
@@ -249,6 +253,7 @@ bg_timeout_sec=45            # default: 0
         assert!(!p.nice_enable);
         assert!(!p.ioprio_enable);
         assert!(!p.dynamic_threads);
+        assert!(!p.adaptive_uclamp);
         assert!(!p.bg_isolate);
         assert_eq!(p.thermal_limit_c, 45);
         assert_eq!(p.bg_timeout_sec, 45);

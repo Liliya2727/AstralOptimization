@@ -21,6 +21,7 @@ use crate::fpsgo;
 use crate::schedctl::SchedCtl;
 use crate::topology::{set_affinity, Masks};
 use crate::walt::Walt;
+use crate::logln;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::time::{Duration, Instant};
@@ -364,6 +365,7 @@ fn tune_pid(
     // engines & emulators still benefit from Prime/Big pinning.
     if let Some(prof) = profiler.as_deref_mut() {
         let mut deltas: Vec<(i32, u64)> = Vec::new();
+        let mut delta_by_tid: HashMap<i32, u64> = HashMap::new();
         for tid in skip_tids {
             let Some(ticks) = read_thread_cpu_ticks(pid, tid) else {
                 continue;
@@ -373,12 +375,23 @@ fn tune_pid(
                 let delta = ticks.saturating_sub(prev);
                 if delta >= DYNAMIC_MIN_TICKS {
                     deltas.push((tid, delta));
+                    delta_by_tid.insert(tid, delta);
                 }
             }
         }
         for (tid, cluster) in select_dynamic_promotions(deltas, pid_has_prime) {
             st.matched += 1;
             if assign_thread(tid, cluster, IoHint::None, cpuset_ready, masks, sched, walt) {
+                let comm = read_thread_comm(pid, tid);
+                let ticks = delta_by_tid.get(&tid).copied().unwrap_or(0);
+                logln!(
+                    "astralopt: dynamic promote pid={} tid={} comm={} -> {:?} (+{} ticks)",
+                    pid,
+                    tid,
+                    comm,
+                    cluster,
+                    ticks
+                );
                 cache.put(tid, cluster.cache_byte());
                 st.written += 1;
             } else {
