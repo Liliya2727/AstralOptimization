@@ -15,7 +15,7 @@
 // tune.rs - the actual per-thread tuning pass over /proc/<pid>/task.
 
 use crate::cache::TidCache;
-use crate::classify::{classify_thread, Cluster, CACHE_SKIP};
+use crate::classify::{classify_io, classify_thread, Cluster, IoHint, CACHE_SKIP};
 use crate::cpuset::{assign_tid_to_cpuset, CPUSET_ROOT};
 use crate::fpsgo;
 use crate::schedctl::SchedCtl;
@@ -31,10 +31,32 @@ fn read_thread_comm(pid: i32, tid: i32) -> String {
     }
 }
 
+/// Moves a thread to `cluster` via cpuset (or sched_setaffinity fallback)
+/// without changing scheduler policy, uclamp, or WALT. Used to evict
+/// unclassified (`Skip`) threads that inherited the single prime core.
+fn move_thread_cpu(tid: i32, cluster: Cluster, cpuset_ready: bool, masks: &Masks) -> bool {
+    if cluster == Cluster::Skip {
+        return false;
+    }
+    if cpuset_ready && assign_tid_to_cpuset(tid, cluster).is_ok() {
+        true
+    } else {
+        let mask = match cluster {
+            Cluster::Little => &masks.little,
+            Cluster::Big => &masks.big,
+            Cluster::Prime => &masks.prime,
+            Cluster::All => &masks.all,
+            Cluster::Skip => unreachable!(),
+        };
+        set_affinity(tid, mask)
+    }
+}
+
 /// Returns true if the thread was actually moved/pinned or re-scheduled.
 fn assign_thread(
     tid: i32,
     cluster: Cluster,
+    io_hint: IoHint,
     cpuset_ready: bool,
     masks: &Masks,
     sched: &SchedCtl,
@@ -44,23 +66,11 @@ fn assign_thread(
         return false;
     }
 
-    let moved = if cpuset_ready && assign_tid_to_cpuset(tid, cluster).is_ok() {
-        true
-    } else {
-        // fallback (cpuset unavailable, or this specific write failed)
-        let mask = match cluster {
-            Cluster::Little => &masks.little,
-            Cluster::Big => &masks.big,
-            Cluster::Prime => &masks.prime,
-            Cluster::All => &masks.all,
-            Cluster::Skip => unreachable!(),
-        };
-        set_affinity(tid, mask)
-    };
+    let moved = move_thread_cpu(tid, cluster, cpuset_ready, masks);
 
-    // RT policy + uclamp/schedtune, then WALT. These are independent of the
-    // cpuset result: they still apply when cpuset is unavailable.
-    let sched_ok = sched.apply(tid, cluster);
+    // RT policy + uclamp/schedtune + nice + ioprio, then WALT. These are
+    // independent of the cpuset result: they still apply when cpuset is unavailable.
+    let sched_ok = sched.apply(tid, cluster, io_hint);
     if sched_ok {
         walt.apply(tid);
     }
@@ -195,9 +205,8 @@ fn tune_pid(
         if cached == CACHE_SKIP {
             // Skipped threads are normally left alone, but one that inherited
             // the prime cpuset from a pinned parent would keep stealing the
-            // single prime core. Move it out once.
-            if prime_tids.contains(&tid)
-                && assign_thread(tid, Cluster::All, cpuset_ready, masks, sched, walt)
+            // single prime core. Move it out once (CPU placement only).
+            if prime_tids.contains(&tid) && move_thread_cpu(tid, Cluster::All, cpuset_ready, masks)
             {
                 st.written += 1;
             }
@@ -217,8 +226,7 @@ fn tune_pid(
 
         let cluster = classify_thread(&comm);
         if cluster == Cluster::Skip {
-            if prime_tids.contains(&tid)
-                && assign_thread(tid, Cluster::All, cpuset_ready, masks, sched, walt)
+            if prime_tids.contains(&tid) && move_thread_cpu(tid, Cluster::All, cpuset_ready, masks)
             {
                 st.written += 1;
             }
@@ -226,9 +234,10 @@ fn tune_pid(
             continue;
         }
 
+        let io_hint = classify_io(&comm);
         let cluster = effective_cluster(cluster, pid_has_prime, holder == Some(tid));
         st.matched += 1;
-        if assign_thread(tid, cluster, cpuset_ready, masks, sched, walt) {
+        if assign_thread(tid, cluster, io_hint, cpuset_ready, masks, sched, walt) {
             if cluster == Cluster::Prime {
                 pid_has_prime = true;
             }

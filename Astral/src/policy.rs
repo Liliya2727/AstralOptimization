@@ -34,6 +34,7 @@
 //   stune_big_boost=20
 
 use std::fs;
+use std::time::SystemTime;
 
 pub const CONFIG_PATH: &str = "/data/adb/.config/AstralOpt/tune.conf";
 
@@ -54,8 +55,11 @@ pub struct Policy {
     pub uclamp_prime_min: u32,
     pub uclamp_big_min: u32,
     pub uclamp_all_min: u32,
+    pub uclamp_little_max: u32,
     pub stune_prime_boost: u32,
     pub stune_big_boost: u32,
+    pub nice_enable: bool,
+    pub ioprio_enable: bool,
     pub bg_timeout_sec: u64,
 }
 
@@ -70,8 +74,11 @@ impl Default for Policy {
             uclamp_prime_min: 512,
             uclamp_big_min: 256,
             uclamp_all_min: 0,
+            uclamp_little_max: 384,
             stune_prime_boost: 50,
             stune_big_boost: 20,
+            nice_enable: true,
+            ioprio_enable: true,
             bg_timeout_sec: 0,
         }
     }
@@ -83,6 +90,10 @@ impl Policy {
             return Self::default();
         };
         Self::parse_str(&text)
+    }
+
+    pub fn config_mtime() -> Option<SystemTime> {
+        fs::metadata(CONFIG_PATH).ok()?.modified().ok()
     }
 
     fn parse_str(text: &str) -> Self {
@@ -118,10 +129,15 @@ impl Policy {
                 }
                 "uclamp_big_min" => p.uclamp_big_min = parse_uclamp(v, p.uclamp_big_min),
                 "uclamp_all_min" => p.uclamp_all_min = parse_uclamp(v, p.uclamp_all_min),
+                "uclamp_little_max" => {
+                    p.uclamp_little_max = parse_uclamp(v, p.uclamp_little_max)
+                }
                 "stune_prime_boost" => {
                     p.stune_prime_boost = parse_pct(v, p.stune_prime_boost)
                 }
                 "stune_big_boost" => p.stune_big_boost = parse_pct(v, p.stune_big_boost),
+                "nice" => p.nice_enable = parse_bool(v, p.nice_enable),
+                "ioprio" => p.ioprio_enable = parse_bool(v, p.ioprio_enable),
                 "bg_timeout_sec" => {
                     if let Ok(n) = v.parse::<u64>() {
                         p.bg_timeout_sec = n;
@@ -195,8 +211,11 @@ boost=true                   # default: 1
 uclamp_prime_min=768         # default: 512
 uclamp_big_min=128           # default: 256
 uclamp_all_min=64            # default: 0
+uclamp_little_max=256        # default: 384
 stune_prime_boost=80         # default: 50
 stune_big_boost=10           # default: 20
+nice=0                       # default: 1
+ioprio=off                   # default: 1
 bg_timeout_sec=45            # default: 0
 ";
         let p = Policy::parse_str(cfg);
@@ -208,8 +227,11 @@ bg_timeout_sec=45            # default: 0
         assert_eq!(p.uclamp_prime_min, 768);
         assert_eq!(p.uclamp_big_min, 128);
         assert_eq!(p.uclamp_all_min, 64);
+        assert_eq!(p.uclamp_little_max, 256);
         assert_eq!(p.stune_prime_boost, 80);
         assert_eq!(p.stune_big_boost, 10);
+        assert!(!p.nice_enable);
+        assert!(!p.ioprio_enable);
         assert_eq!(p.bg_timeout_sec, 45);
     }
 }

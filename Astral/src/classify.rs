@@ -77,6 +77,12 @@ pub const THREAD_RULES: &[(&str, Cluster)] = &[
     ("TaskGraph", Cluster::Big),
     ("TaskGraphThreadHP", Cluster::Big),
     ("TaskGraphThreadSlightlyBelowNormal", Cluster::Big),
+    ("Godot", Cluster::Big),
+    ("SDLThread", Cluster::Big),
+    ("AudioMixer", Cluster::Big),
+    ("CPUThread", Cluster::Big),
+    ("GS", Cluster::Big),
+    ("EE", Cluster::Big),
     
     ("AsyncReadManager", Cluster::All),
     ("AssetLoader", Cluster::All),
@@ -102,21 +108,60 @@ pub const THREAD_RULES: &[(&str, Cluster)] = &[
 /// kernel TASK_COMM_LEN - 1: /proc/<pid>/task/<tid>/comm is truncated to this.
 pub const COMM_MAX: usize = 15;
 
+/// I/O priority hint derived from thread comm name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoHint {
+    None,
+    /// Asset streaming / disk loaders -> high best-effort I/O priority.
+    High,
+    /// Background log shippers -> idle I/O priority.
+    Idle,
+}
+
+const IO_HIGH_PREFIXES: &[&str] = &[
+    "AsyncReadManager",
+    "AssetLoader",
+    "UnityPreload",
+    "GIOThreadPool",
+];
+
+const IO_IDLE_PREFIXES: &[&str] = &["LogSender", "LogSendManager-"];
+
+fn starts_with_truncated(comm: &str, pattern: &str) -> bool {
+    let p = if pattern.len() > COMM_MAX {
+        &pattern[..COMM_MAX]
+    } else {
+        pattern
+    };
+    comm.starts_with(p)
+}
+
 /// /proc/<pid>/task/<tid>/comm is truncated to 15 chars by the kernel, so
 /// patterns longer than that (e.g. "AsyncReadManager") must be truncated
 /// too or they never match.
 pub fn classify_thread(comm: &str) -> Cluster {
     for (pattern, cluster) in THREAD_RULES {
-        let p = if pattern.len() > COMM_MAX {
-            &pattern[..COMM_MAX]
-        } else {
-            pattern
-        };
-        if comm.starts_with(p) {
+        if starts_with_truncated(comm, pattern) {
             return *cluster;
         }
     }
     Cluster::Skip
+}
+
+pub fn classify_io(comm: &str) -> IoHint {
+    if IO_HIGH_PREFIXES
+        .iter()
+        .any(|p| starts_with_truncated(comm, p))
+    {
+        return IoHint::High;
+    }
+    if IO_IDLE_PREFIXES
+        .iter()
+        .any(|p| starts_with_truncated(comm, p))
+    {
+        return IoHint::Idle;
+    }
+    IoHint::None
 }
 
 #[cfg(test)]
@@ -174,6 +219,15 @@ mod tests {
         assert_eq!(classify_thread("UnityMain"), Cluster::Prime);
         assert_eq!(classify_thread("RenderThread"), Cluster::Big);
         assert_eq!(classify_thread("UnityGfx"), Cluster::Big);
+        assert_eq!(classify_thread("Godot"), Cluster::Big);
         assert_eq!(classify_thread("some_random_thread"), Cluster::Skip);
+    }
+
+    #[test]
+    fn io_hints_match_asset_and_log_threads() {
+        assert_eq!(classify_io("AsyncReadManage"), IoHint::High);
+        assert_eq!(classify_io("AssetLoader"), IoHint::High);
+        assert_eq!(classify_io("LogSender"), IoHint::Idle);
+        assert_eq!(classify_io("UnityMain"), IoHint::None);
     }
 }

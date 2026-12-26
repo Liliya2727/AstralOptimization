@@ -133,9 +133,21 @@ pub const SCHED_FLAG_RESET_ON_FORK: u64 = 0x01;
 pub const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
 pub const SCHED_FLAG_UTIL_CLAMP_MAX: u64 = 0x40;
 
-/// asm-generic syscall number used by aarch64 (verified on this device).
+/// asm-generic syscall numbers used by aarch64.
+pub const NR_IOPRIO_SET: i64 = 30;
 pub const NR_SCHED_SETATTR: i64 = 274;
 pub const UCLAMP_MAX: u32 = 1024;
+
+pub const PRIO_PROCESS: i32 = 0;
+
+pub const IOPRIO_WHO_PROCESS: i32 = 1;
+pub const IOPRIO_CLASS_BE: i32 = 2;
+pub const IOPRIO_CLASS_IDLE: i32 = 3;
+pub const IOPRIO_CLASS_SHIFT: i32 = 13;
+
+pub const fn ioprio_prio_value(class: i32, data: i32) -> i32 {
+    (class << IOPRIO_CLASS_SHIFT) | data
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -163,7 +175,8 @@ pub struct SchedAttr {
 
 unsafe extern "C" {
     pub fn sched_setscheduler(pid: i32, policy: i32, param: *const SchedParam) -> i32;
-    /// Generic syscall entry point; used for sched_setattr(2).
+    pub fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    /// Generic syscall entry point; used for sched_setattr(2) and ioprio_set(2).
     pub fn syscall(num: i64, ...) -> i64;
 }
 

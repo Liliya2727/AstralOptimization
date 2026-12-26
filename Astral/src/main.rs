@@ -216,9 +216,10 @@ fn main() {
 
     // AsoulOpt-compatible extensions, all feature-gated via tune.conf and
     // self-detecting so unsupported kernels stay no-op.
-    let policy = Policy::load();
-    let sched = SchedCtl::init(&policy);
-    let walt = Walt::init(&policy);
+    let mut policy = Policy::load();
+    let mut config_mtime = Policy::config_mtime();
+    let mut sched = SchedCtl::init(&policy);
+    let mut walt = Walt::init(&policy);
 
     update_module_description(&desc_alive(std::process::id()));
 
@@ -281,6 +282,18 @@ fn main() {
             if !pids.is_empty() {
                 active = true;
 
+                if !had_active_game {
+                    let cur_mtime = Policy::config_mtime();
+                    if cur_mtime != config_mtime {
+                        config_mtime = cur_mtime;
+                        policy = Policy::load();
+                        sched.update_policy(&policy);
+                        walt.update_policy(&policy);
+                        logln!("astralopt: reloaded tune.conf for new game session");
+                    }
+                    walt.on_game_enter();
+                }
+
                 let force = last_refresh.elapsed() >= Duration::from_secs(REFRESH_SEC);
                 if force {
                     last_refresh = Instant::now();
@@ -319,6 +332,7 @@ fn main() {
         if !active && had_active_game {
             logln!("astralopt: no active game (gameinfo empty/stale)");
             sched.restore_all();
+            walt.on_game_exit();
             last_seen_pkg.clear();
             had_active_game = false;
         }
@@ -327,8 +341,9 @@ fn main() {
         thread::sleep(Duration::from_secs(sleep));
     }
 
-    // Return RT policies and uclamp to their original values.
+    // Return RT policies, uclamp, nice, ioprio, and WALT to original values.
     sched.restore_all();
+    walt.on_game_exit();
 
     update_module_description(DESC_STOPPED);
 

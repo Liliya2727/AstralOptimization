@@ -27,6 +27,7 @@
 use crate::policy::Policy;
 use crate::logln;
 use std::fs;
+use std::sync::Mutex;
 
 const REDUCE: &str = "/proc/sys/walt/task_reduce_affinity";
 const BOOST: &str = "/proc/sys/walt/sched_per_task_boost";
@@ -37,6 +38,7 @@ pub struct Walt {
     reduce: bool,
     boost: bool,
     pipeline: bool,
+    saved_pipeline: Mutex<Option<String>>,
 }
 
 impl Walt {
@@ -46,6 +48,7 @@ impl Walt {
             reduce: std::path::Path::new(REDUCE).exists(),
             boost: std::path::Path::new(BOOST).exists(),
             pipeline: std::path::Path::new(PIPELINE).exists(),
+            saved_pipeline: Mutex::new(None),
         };
         if me.enabled && (me.reduce || me.boost || me.pipeline) {
             logln!(
@@ -58,8 +61,43 @@ impl Walt {
         me
     }
 
+    pub fn update_policy(&mut self, policy: &Policy) {
+        self.enabled = policy.walt_enable;
+    }
+
     pub fn available(&self) -> bool {
         self.enabled && (self.reduce || self.boost || self.pipeline)
+    }
+
+    /// Session-level WALT setup: write `sched_pipeline_special` once per game
+    /// session and remember its original value for restore.
+    pub fn on_game_enter(&self) {
+        if !self.enabled || !self.pipeline {
+            return;
+        }
+        if let Ok(mut saved) = self.saved_pipeline.lock() {
+            if saved.is_none() {
+                if let Ok(orig) = fs::read_to_string(PIPELINE) {
+                    *saved = Some(orig);
+                }
+            }
+        }
+        let _ = fs::write(PIPELINE, "0\n");
+    }
+
+    /// Restore session-level WALT sysctls when leaving a game or shutting down.
+    pub fn on_game_exit(&self) {
+        if !self.pipeline {
+            return;
+        }
+        let orig = self
+            .saved_pipeline
+            .lock()
+            .ok()
+            .and_then(|mut s| s.take());
+        if let Some(val) = orig {
+            let _ = fs::write(PIPELINE, val);
+        }
     }
 
     /// Called per matched thread. Best-effort: a missing/read-only node is
@@ -74,8 +112,11 @@ impl Walt {
         if self.boost {
             let _ = fs::write(BOOST, format!("{tid} 1\n"));
         }
-        if self.pipeline {
-            let _ = fs::write(PIPELINE, "0\n");
-        }
+    }
+}
+
+impl Drop for Walt {
+    fn drop(&mut self) {
+        self.on_game_exit();
     }
 }
